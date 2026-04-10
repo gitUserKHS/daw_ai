@@ -1,0 +1,116 @@
+# Environment variables
+.env
+.venv*/
+graphify-out/
+
+# Build directories
+cmake-build-*/
+build/
+Build/
+
+# IDE files
+.vscode/
+.idea/
+*.code-workspace
+*.swp
+*.swo
+*~
+
+# macOS
+.DS_Store
+*.dSYM/
+
+# Certificates
+*.p12
+
+# Clangd
+.cache/
+
+# Prerequisites
+*.d
+
+# Compiled Object files
+*.slo
+*.lo
+*.o
+*.obj
+
+# Precompiled Headers
+*.gch
+*.pch
+
+# Linker files
+*.ilk
+
+# Debugger Files
+*.pdb
+
+# Compiled Dynamic libraries
+*.so
+*.dylib
+*.dll
+
+# Fortran module files
+*.mod
+*.smod
+
+# Compiled Static libraries
+*.lai
+*.la
+*.a
+*.lib
+
+# Executables
+*.exe
+*.out
+*.app
+
+# debug information files
+*.dwo
+
+# CMake
+CMakeCache.txt
+CMakeFiles
+CMakeScripts
+Testing
+Makefile
+cmake_install.cmake
+install_manifest.txt
+compile_commands.json
+CTestTestfile.cmake
+_deps
+
+# Catch2
+catch2-*
+
+# JUCE
+JuceLibraryCode/
+Builds/
+*.jucer.bak
+.mcp.json
+
+# Claude Code local settings
+.claude/settings.local.json
+
+# CodeQL
+_codeql_detected_source_root
+
+# User-specific config files
+magda_config.txt
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+.Python
+
+# Vibe Artifacts
+.vibe_artifacts/
+
+# MkDocs build output
+manual/site/

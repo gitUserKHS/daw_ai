@@ -1,0 +1,14 @@
+# Temporary upstream comparison clones
+upstream_magda_core/
+upstream_magda_core_clean/
+
+# Build artifacts
+**/cmake-build*/
+**/build/
+**/.vs/
+**/.idea/
+**/__pycache__/
+
+# Keep source Makefiles from the imported MAGDA workspace
+!magda_core_web_copilot_mvp/magda-core-main/Makefile
+!magda_core_web_copilot_mvp/magda-core-main/manual/Makefile

@@ -1,0 +1,2359 @@
+#include "dsl_interpreter.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <random>
+
+#include "../daw/audio/AudioThumbnailManager.hpp"
+#include "../daw/core/ClipManager.hpp"
+#include "../daw/core/ClipPropertyCommands.hpp"
+#include "../daw/core/DeviceInfo.hpp"
+#include "../daw/core/MidiNoteCommands.hpp"
+#include "../daw/core/PluginAlias.hpp"
+#include "../daw/core/SelectionManager.hpp"
+#include "../daw/core/TrackManager.hpp"
+#include "../daw/core/UndoManager.hpp"
+#include "../daw/engine/AudioEngine.hpp"
+#include "../daw/engine/TracktionEngineWrapper.hpp"
+#include "music_helpers.hpp"
+
+namespace magda::dsl {
+
+// ============================================================================
+// Tokenizer Implementation
+// ============================================================================
+
+Tokenizer::Tokenizer(const char* input)
+    : input_(input), pos_(input), line_(1), col_(1), hasPeeked_(false) {}
+
+void Tokenizer::skipWhitespace() {
+    while (*pos_) {
+        if (*pos_ == ' ' || *pos_ == '\t' || *pos_ == '\r') {
+            pos_++;
+            col_++;
+        } else if (*pos_ == '\n') {
+            pos_++;
+            line_++;
+            col_ = 1;
+        } else if (*pos_ == '/' && *(pos_ + 1) == '/') {
+            skipComment();
+        } else {
+            break;
+        }
+    }
+}
+
+void Tokenizer::skipComment() {
+    while (*pos_ && *pos_ != '\n') {
+        pos_++;
+    }
+}
+
+Token Tokenizer::readIdentifier() {
+    int startCol = col_;
+    const char* start = pos_;
+
+    while (*pos_ &&
+           (std::isalnum(static_cast<unsigned char>(*pos_)) || *pos_ == '_' || *pos_ == '#')) {
+        pos_++;
+        col_++;
+    }
+
+    return Token(TokenType::IDENTIFIER, std::string(start, static_cast<size_t>(pos_ - start)),
+                 line_, startCol);
+}
+
+Token Tokenizer::readString() {
+    int startCol = col_;
+    pos_++;  // Skip opening quote
+    col_++;
+
+    std::string value;
+    while (*pos_ && *pos_ != '"') {
+        if (*pos_ == '\\' && *(pos_ + 1)) {
+            pos_++;
+            col_++;
+            switch (*pos_) {
+                case 'n':
+                    value += '\n';
+                    break;
+                case 't':
+                    value += '\t';
+                    break;
+                case 'r':
+                    value += '\r';
+                    break;
+                case '"':
+                    value += '"';
+                    break;
+                case '\\':
+                    value += '\\';
+                    break;
+                default:
+                    value += *pos_;
+                    break;
+            }
+        } else {
+            value += *pos_;
+        }
+        pos_++;
+        col_++;
+    }
+
+    if (*pos_ == '"') {
+        pos_++;
+        col_++;
+    } else {
+        return Token(TokenType::ERROR, "Unterminated string", line_, startCol);
+    }
+
+    return Token(TokenType::STRING, value, line_, startCol);
+}
+
+Token Tokenizer::readNumber() {
+    int startCol = col_;
+    const char* start = pos_;
+
+    if (*pos_ == '-') {
+        pos_++;
+        col_++;
+    }
+
+    while (*pos_ && std::isdigit(static_cast<unsigned char>(*pos_))) {
+        pos_++;
+        col_++;
+    }
+
+    if (*pos_ == '.') {
+        pos_++;
+        col_++;
+        while (*pos_ && std::isdigit(static_cast<unsigned char>(*pos_))) {
+            pos_++;
+            col_++;
+        }
+    }
+
+    return Token(TokenType::NUMBER, std::string(start, static_cast<size_t>(pos_ - start)), line_,
+                 startCol);
+}
+
+Token Tokenizer::next() {
+    if (hasPeeked_) {
+        hasPeeked_ = false;
+        return peeked_;
+    }
+
+    skipWhitespace();
+
+    if (!*pos_)
+        return Token(TokenType::END_OF_INPUT, "", line_, col_);
+
+    int startCol = col_;
+    char c = *pos_;
+
+    switch (c) {
+        case '(':
+            pos_++;
+            col_++;
+            return Token(TokenType::LPAREN, "(", line_, startCol);
+        case ')':
+            pos_++;
+            col_++;
+            return Token(TokenType::RPAREN, ")", line_, startCol);
+        case '[':
+            pos_++;
+            col_++;
+            return Token(TokenType::LBRACKET, "[", line_, startCol);
+        case ']':
+            pos_++;
+            col_++;
+            return Token(TokenType::RBRACKET, "]", line_, startCol);
+        case '.':
+            pos_++;
+            col_++;
+            return Token(TokenType::DOT, ".", line_, startCol);
+        case ',':
+            pos_++;
+            col_++;
+            return Token(TokenType::COMMA, ",", line_, startCol);
+        case ';':
+            pos_++;
+            col_++;
+            return Token(TokenType::SEMICOLON, ";", line_, startCol);
+        case '@':
+            pos_++;
+            col_++;
+            return Token(TokenType::AT, "@", line_, startCol);
+        case '=':
+            pos_++;
+            col_++;
+            if (*pos_ == '=') {
+                pos_++;
+                col_++;
+                return Token(TokenType::EQUALS_EQUALS, "==", line_, startCol);
+            }
+            return Token(TokenType::EQUALS, "=", line_, startCol);
+        case '!':
+            pos_++;
+            col_++;
+            if (*pos_ == '=') {
+                pos_++;
+                col_++;
+                return Token(TokenType::NOT_EQUALS, "!=", line_, startCol);
+            }
+            return Token(TokenType::ERROR, "!", line_, startCol);
+        case '>':
+            pos_++;
+            col_++;
+            if (*pos_ == '=') {
+                pos_++;
+                col_++;
+                return Token(TokenType::GREATER_EQUALS, ">=", line_, startCol);
+            }
+            return Token(TokenType::GREATER, ">", line_, startCol);
+        case '<':
+            pos_++;
+            col_++;
+            if (*pos_ == '=') {
+                pos_++;
+                col_++;
+                return Token(TokenType::LESS_EQUALS, "<=", line_, startCol);
+            }
+            return Token(TokenType::LESS, "<", line_, startCol);
+        default:
+            break;
+    }
+
+    if (c == '"')
+        return readString();
+
+    if (std::isdigit(static_cast<unsigned char>(c)) ||
+        (c == '-' && std::isdigit(static_cast<unsigned char>(*(pos_ + 1)))))
+        return readNumber();
+
+    if (std::isalpha(static_cast<unsigned char>(c)) || c == '_' || c == '#')
+        return readIdentifier();
+
+    // Unknown character - skip it
+    pos_++;
+    col_++;
+    return Token(TokenType::ERROR, std::string(1, c), line_, startCol);
+}
+
+Token Tokenizer::peek() {
+    if (!hasPeeked_) {
+        peeked_ = next();
+        hasPeeked_ = true;
+    }
+    return peeked_;
+}
+
+bool Tokenizer::hasMore() const {
+    if (hasPeeked_)
+        return peeked_.type != TokenType::END_OF_INPUT;
+
+    const char* p = pos_;
+    while (*p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
+        p++;
+    return *p != '\0';
+}
+
+bool Tokenizer::expect(TokenType type) {
+    Token t = next();
+    return t.type == type;
+}
+
+bool Tokenizer::expect(const char* identifier) {
+    Token t = next();
+    return t.type == TokenType::IDENTIFIER && t.value == identifier;
+}
+
+Tokenizer::Position Tokenizer::savePosition() const {
+    return {pos_, line_, col_, peeked_, hasPeeked_};
+}
+
+void Tokenizer::restorePosition(const Position& p) {
+    pos_ = p.pos;
+    line_ = p.line;
+    col_ = p.col;
+    peeked_ = p.peeked;
+    hasPeeked_ = p.hasPeeked;
+}
+
+// ============================================================================
+// Params Implementation
+// ============================================================================
+
+void Params::set(const std::string& key, const std::string& value) {
+    params_[key] = value;
+}
+
+bool Params::has(const std::string& key) const {
+    return params_.find(key) != params_.end();
+}
+
+std::string Params::get(const std::string& key, const std::string& def) const {
+    auto it = params_.find(key);
+    return (it != params_.end()) ? it->second : def;
+}
+
+int Params::getInt(const std::string& key, int def) const {
+    auto it = params_.find(key);
+    if (it == params_.end())
+        return def;
+    return std::atoi(it->second.c_str());
+}
+
+double Params::getFloat(const std::string& key, double def) const {
+    auto it = params_.find(key);
+    if (it == params_.end())
+        return def;
+    return std::atof(it->second.c_str());
+}
+
+bool Params::getBool(const std::string& key, bool def) const {
+    auto it = params_.find(key);
+    if (it == params_.end())
+        return def;
+    return it->second == "true" || it->second == "True" || it->second == "1";
+}
+
+// ============================================================================
+// Interpreter Implementation
+// ============================================================================
+
+Interpreter::Interpreter() {}
+
+bool Interpreter::execute(const char* dslCode) {
+    if (!dslCode || !*dslCode) {
+        ctx_.setError("Empty DSL code");
+        return false;
+    }
+
+    ctx_ = InterpreterContext();
+
+    // Inject selected clip from UI so note operations work without explicit selection
+    auto& sm = SelectionManager::getInstance();
+    auto selectedClip = sm.getSelectedClip();
+    if (selectedClip != INVALID_CLIP_ID)
+        ctx_.currentClipId = selectedClip;
+
+    DBG("MAGDA DSL: Executing: " + juce::String(dslCode).substring(0, 200));
+
+    Tokenizer tok(dslCode);
+
+    int succeeded = 0;
+    int failed = 0;
+
+    while (tok.hasMore()) {
+        auto savedPos = tok.savePosition();
+
+        if (!parseStatement(tok)) {
+            // Log the error as a warning and skip to the next statement
+            ctx_.addResult("[!] " + ctx_.error);
+            ctx_.error.clear();
+            ctx_.hasError = false;
+            failed++;
+
+            // Advance past the failed statement to the next one.
+            // Statements start with 'track' or 'filter' at the beginning of a line.
+            // Skip tokens until we find a statement-starting keyword or EOF.
+            tok.restorePosition(savedPos);
+            tok.next();  // skip past the keyword that started this failed statement
+            while (tok.hasMore()) {
+                auto next = tok.peek();
+                if (next.is("track") || next.is("filter") || next.type == TokenType::END_OF_INPUT)
+                    break;
+                tok.next();
+            }
+            continue;
+        }
+
+        succeeded++;
+
+        if (tok.peek().is(TokenType::SEMICOLON))
+            tok.next();
+    }
+
+    DBG("MAGDA DSL: Execution complete");
+
+    if (succeeded == 0 && failed > 0) {
+        ctx_.setError("All " + juce::String(failed) + " statement(s) failed");
+        return false;
+    }
+
+    return true;
+}
+
+bool Interpreter::parseStatement(Tokenizer& tok) {
+    Token t = tok.peek();
+
+    if (t.is("track"))
+        return parseTrackStatement(tok);
+    else if (t.is("filter"))
+        return parseFilterStatement(tok);
+    else if (t.is("groove"))
+        return parseGrooveStatement(tok);
+    else if (t.type == TokenType::END_OF_INPUT) {
+        return true;
+    } else {
+        ctx_.setError("Unexpected token '" + juce::String(t.value) + "' at line " +
+                      juce::String(t.line));
+        return false;
+    }
+}
+
+bool Interpreter::parseTrackStatement(Tokenizer& tok) {
+    tok.next();  // consume 'track'
+
+    if (!tok.expect(TokenType::LPAREN)) {
+        ctx_.setError("Expected '(' after 'track'");
+        return false;
+    }
+
+    Params params;
+    if (!parseParams(tok, params))
+        return false;
+
+    if (!tok.expect(TokenType::RPAREN)) {
+        ctx_.setError("Expected ')' after track parameters");
+        return false;
+    }
+
+    auto& tm = TrackManager::getInstance();
+
+    if (params.has("id")) {
+        // Reference existing track by 1-based index
+        int id = params.getInt("id");
+        int index = id - 1;
+        if (index < 0 || index >= tm.getNumTracks()) {
+            ctx_.setError("Track " + juce::String(id) + " not found");
+            return false;
+        }
+        ctx_.currentTrackId = tm.getTracks()[static_cast<size_t>(index)].id;
+    } else if (params.has("name")) {
+        juce::String name(params.get("name"));
+        bool forceNew = params.getBool("new", false);
+
+        int existingId = forceNew ? -1 : findTrackByName(name);
+
+        if (existingId >= 0) {
+            ctx_.currentTrackId = existingId;
+            DBG("MAGDA DSL: Found existing track '" + name + "'");
+        } else {
+            auto trackType = parseTrackType(params);
+            auto trackId = tm.createTrack(name, trackType);
+            ctx_.currentTrackId = trackId;
+            ctx_.addResult("Created track '" + name + "'");
+        }
+    } else {
+        // track() with no params — create unnamed track
+        auto trackType = parseTrackType(params);
+        auto trackId = tm.createTrack("", trackType);
+        ctx_.currentTrackId = trackId;
+        ctx_.addResult("Created track");
+    }
+
+    return parseMethodChain(tok);
+}
+
+bool Interpreter::parseFilterStatement(Tokenizer& tok) {
+    tok.next();  // consume 'filter'
+
+    if (!tok.expect(TokenType::LPAREN)) {
+        ctx_.setError("Expected '(' after 'filter'");
+        return false;
+    }
+
+    Token collection = tok.next();
+    if (!collection.is("tracks")) {
+        ctx_.setError("Expected 'tracks' in filter, got '" + juce::String(collection.value) + "'");
+        return false;
+    }
+
+    if (!tok.expect(TokenType::COMMA)) {
+        ctx_.setError("Expected ',' after 'tracks'");
+        return false;
+    }
+
+    // Parse condition: track.field == "value"
+    Token trackToken = tok.next();
+    if (!trackToken.is("track")) {
+        ctx_.setError("Expected 'track' in filter condition");
+        return false;
+    }
+
+    if (!tok.expect(TokenType::DOT)) {
+        ctx_.setError("Expected '.' after 'track'");
+        return false;
+    }
+
+    Token field = tok.next();
+    if (field.type != TokenType::IDENTIFIER) {
+        ctx_.setError("Expected field name after 'track.'");
+        return false;
+    }
+
+    Token op = tok.next();
+    if (op.type != TokenType::EQUALS_EQUALS) {
+        ctx_.setError("Expected '==' in filter condition");
+        return false;
+    }
+
+    Token value = tok.next();
+    if (value.type != TokenType::STRING) {
+        ctx_.setError("Expected string value in filter condition");
+        return false;
+    }
+
+    if (!tok.expect(TokenType::RPAREN)) {
+        ctx_.setError("Expected ')' after filter condition");
+        return false;
+    }
+
+    // Execute filter: find matching tracks
+    auto& tm = TrackManager::getInstance();
+    ctx_.filteredTrackIds.clear();
+
+    if (field.value == "name") {
+        for (const auto& track : tm.getTracks()) {
+            if (track.name == juce::String(value.value))
+                ctx_.filteredTrackIds.push_back(track.id);
+        }
+    }
+
+    ctx_.inFilterContext = true;
+    ctx_.addResult("Filter matched " +
+                   juce::String(static_cast<int>(ctx_.filteredTrackIds.size())) + " track(s)");
+
+    bool result = parseMethodChain(tok);
+
+    ctx_.inFilterContext = false;
+    ctx_.filteredTrackIds.clear();
+
+    return result;
+}
+
+bool Interpreter::parseMethodChain(Tokenizer& tok) {
+    while (tok.peek().is(TokenType::DOT)) {
+        tok.next();  // consume '.'
+
+        Token first = tok.next();
+        if (first.type != TokenType::IDENTIFIER) {
+            ctx_.setError("Expected method name after '.'");
+            return false;
+        }
+
+        // Check for dot-namespace syntax: namespace.method
+        std::string methodKey;
+        if (tok.peek().is(TokenType::DOT)) {
+            tok.next();  // consume second '.'
+            Token second = tok.next();
+            if (second.type != TokenType::IDENTIFIER) {
+                ctx_.setError("Expected method name after '" + juce::String(first.value) + ".'");
+                return false;
+            }
+            methodKey = first.value + "." + second.value;
+        } else {
+            methodKey = first.value;
+        }
+
+        // Methods that parse their own syntax (no standard params)
+        if (methodKey == "for_each") {
+            if (!executeForEach(tok))
+                return false;
+            continue;
+        }
+        if (methodKey == "clips.select") {
+            if (!executeSelectClips(tok))
+                return false;
+            continue;
+        }
+        if (methodKey == "notes.select") {
+            if (!executeSelectNotes(tok))
+                return false;
+            continue;
+        }
+
+        if (!tok.expect(TokenType::LPAREN)) {
+            ctx_.setError("Expected '(' after method '" + juce::String(methodKey) + "'");
+            return false;
+        }
+
+        Params params;
+        if (!parseParams(tok, params))
+            return false;
+
+        if (!tok.expect(TokenType::RPAREN)) {
+            ctx_.setError("Expected ')' after method parameters");
+            return false;
+        }
+
+        bool success = false;
+        if (methodKey == "clip.new")
+            success = executeNewClip(params);
+        else if (methodKey == "track.set")
+            success = executeSetTrack(params);
+        else if (methodKey == "delete")
+            success = executeDelete();
+        else if (methodKey == "clip.delete")
+            success = executeDeleteClip(params);
+        else if (methodKey == "clip.rename")
+            success = executeRenameClip(params);
+        else if (methodKey == "fx.add")
+            success = executeAddFx(params);
+        else if (methodKey == "select")
+            success = executeSelect();
+        else if (methodKey == "notes.add")
+            success = executeAddNote(params);
+        else if (methodKey == "notes.add_chord")
+            success = executeAddChord(params);
+        else if (methodKey == "notes.add_arpeggio")
+            success = executeAddArpeggio(params);
+        else if (methodKey == "notes.delete")
+            success = executeDeleteNotes();
+        else if (methodKey == "notes.transpose")
+            success = executeTranspose(params);
+        else if (methodKey == "notes.set_pitch")
+            success = executeSetPitch(params);
+        else if (methodKey == "notes.set_velocity")
+            success = executeSetVelocity(params);
+        else if (methodKey == "notes.quantize")
+            success = executeQuantize(params);
+        else if (methodKey == "notes.resize")
+            success = executeResizeNotes(params);
+        else {
+            ctx_.setError("Unknown method: " + juce::String(methodKey));
+            return false;
+        }
+
+        if (!success)
+            return false;
+    }
+
+    return true;
+}
+
+bool Interpreter::parseParams(Tokenizer& tok, Params& outParams) {
+    outParams.clear();
+
+    if (tok.peek().is(TokenType::RPAREN))
+        return true;
+
+    while (true) {
+        Token key = tok.next();
+        if (key.type != TokenType::IDENTIFIER) {
+            ctx_.setError("Expected parameter name, got '" + juce::String(key.value) + "'");
+            return false;
+        }
+
+        if (!tok.expect(TokenType::EQUALS)) {
+            ctx_.setError("Expected '=' after parameter '" + juce::String(key.value) + "'");
+            return false;
+        }
+
+        std::string value;
+        if (!parseValue(tok, value))
+            return false;
+
+        outParams.set(key.value, value);
+
+        if (tok.peek().is(TokenType::COMMA))
+            tok.next();
+        else
+            break;
+    }
+
+    return true;
+}
+
+bool Interpreter::parseValue(Tokenizer& tok, std::string& outValue) {
+    Token t = tok.next();
+
+    if (t.type == TokenType::STRING || t.type == TokenType::NUMBER) {
+        outValue = t.value;
+        return true;
+    }
+
+    if (t.type == TokenType::IDENTIFIER) {
+        // Check for function call: identifier(args...)
+        if (tok.peek().is(TokenType::LPAREN)) {
+            tok.next();  // consume '('
+            return evaluateFunction(t.value, tok, outValue);
+        }
+        outValue = t.value;
+        return true;
+    }
+
+    ctx_.setError("Expected value, got '" + juce::String(t.value) + "'");
+    return false;
+}
+
+// ============================================================================
+// Built-in Functions
+// ============================================================================
+
+bool Interpreter::evaluateFunction(const std::string& name, Tokenizer& tok, std::string& outValue) {
+    // Parse arguments as comma-separated values
+    std::vector<std::string> args;
+    if (!tok.peek().is(TokenType::RPAREN)) {
+        while (true) {
+            std::string arg;
+            if (!parseValue(tok, arg))
+                return false;
+            args.push_back(arg);
+            if (tok.peek().is(TokenType::COMMA))
+                tok.next();
+            else
+                break;
+        }
+    }
+    if (!tok.expect(TokenType::RPAREN)) {
+        ctx_.setError("Expected ')' after function arguments");
+        return false;
+    }
+
+    if (name == "random") {
+        if (args.size() != 2) {
+            ctx_.setError("random() requires 2 arguments: random(min, max)");
+            return false;
+        }
+        double lo = std::stod(args[0]);
+        double hi = std::stod(args[1]);
+        if (lo > hi)
+            std::swap(lo, hi);
+
+        static thread_local std::mt19937 rng{std::random_device{}()};
+
+        // Integer range if both args are integers
+        bool isInt =
+            (args[0].find('.') == std::string::npos) && (args[1].find('.') == std::string::npos);
+        if (isInt) {
+            std::uniform_int_distribution<int> dist(static_cast<int>(lo), static_cast<int>(hi));
+            outValue = std::to_string(dist(rng));
+        } else {
+            std::uniform_real_distribution<double> dist(lo, hi);
+            outValue = std::to_string(dist(rng));
+        }
+        return true;
+    }
+
+    ctx_.setError("Unknown function: " + juce::String(name));
+    return false;
+}
+
+// ============================================================================
+// Execution Methods
+// ============================================================================
+
+bool Interpreter::executeNewClip(const Params& params) {
+    if (ctx_.currentTrackId < 0) {
+        ctx_.setError("No track context for clip.new");
+        return false;
+    }
+
+    double lengthBars = params.getFloat("length_bars", 4.0);
+    double bar;
+
+    if (params.has("bar")) {
+        bar = params.getFloat("bar", 1.0);
+    } else {
+        // No position specified — place after the last clip on this track
+        bar = 1.0;
+        double bpm = 120.0;
+        auto* engine = TrackManager::getInstance().getAudioEngine();
+        if (engine)
+            bpm = engine->getTempo();
+        double secondsPerBar = 4.0 * 60.0 / bpm;
+
+        auto& cm = ClipManager::getInstance();
+        for (auto cid : cm.getClipsOnTrack(ctx_.currentTrackId)) {
+            auto* clip = cm.getClip(cid);
+            if (!clip)
+                continue;
+            // Convert clip end time to 1-based bar, round up to next full bar
+            double clipEndBar = (clip->startTime + clip->length) / secondsPerBar + 1.0;
+            double nextBar = std::ceil(clipEndBar - 0.001);  // tolerance for floating point
+            if (nextBar > bar)
+                bar = nextBar;
+        }
+    }
+
+    if (bar < 1.0) {
+        ctx_.setError("Bar number must be positive, got " + juce::String(bar));
+        return false;
+    }
+    if (lengthBars <= 0.0) {
+        ctx_.setError("Clip length must be positive, got " + juce::String(lengthBars));
+        return false;
+    }
+
+    double startTime = barsToTime(bar);
+    double length = barsToTime(bar + lengthBars) - startTime;
+
+    auto& cm = ClipManager::getInstance();
+    auto clipId = cm.createMidiClip(ctx_.currentTrackId, startTime, length);
+
+    if (clipId < 0) {
+        ctx_.setError("Failed to create clip");
+        return false;
+    }
+
+    ctx_.currentClipId = clipId;
+    ctx_.addResult("Created MIDI clip at bar " + juce::String(bar, 2) + ", length " +
+                   juce::String(lengthBars, 2) + " bars");
+    return true;
+}
+
+bool Interpreter::executeSetTrack(const Params& params) {
+    auto& tm = TrackManager::getInstance();
+
+    auto applyToTrack = [&](int trackId) {
+        if (params.has("name"))
+            tm.setTrackName(trackId, juce::String(params.get("name")));
+
+        if (params.has("volume_db")) {
+            double db = params.getFloat("volume_db");
+            float vol = static_cast<float>(std::pow(10.0, db / 20.0));
+            tm.setTrackVolume(trackId, vol);
+        }
+
+        if (params.has("pan"))
+            tm.setTrackPan(trackId, static_cast<float>(params.getFloat("pan")));
+
+        if (params.has("mute"))
+            tm.setTrackMuted(trackId, params.getBool("mute"));
+
+        if (params.has("solo"))
+            tm.setTrackSoloed(trackId, params.getBool("solo"));
+    };
+
+    if (ctx_.inFilterContext) {
+        for (int trackId : ctx_.filteredTrackIds)
+            applyToTrack(trackId);
+        ctx_.addResult("Updated " + juce::String(static_cast<int>(ctx_.filteredTrackIds.size())) +
+                       " track(s)");
+    } else if (ctx_.currentTrackId >= 0) {
+        applyToTrack(ctx_.currentTrackId);
+
+        // Build result description
+        juce::StringArray changes;
+        if (params.has("name"))
+            changes.add("name='" + juce::String(params.get("name")) + "'");
+        if (params.has("volume_db"))
+            changes.add("volume=" + juce::String(params.get("volume_db")) + "dB");
+        if (params.has("pan"))
+            changes.add("pan=" + juce::String(params.get("pan")));
+        if (params.has("mute"))
+            changes.add("mute=" + juce::String(params.get("mute")));
+        if (params.has("solo"))
+            changes.add("solo=" + juce::String(params.get("solo")));
+        ctx_.addResult("Set track: " + changes.joinIntoString(", "));
+    } else {
+        ctx_.setError("No track context for track.set");
+        return false;
+    }
+
+    return true;
+}
+
+bool Interpreter::executeDelete() {
+    auto& tm = TrackManager::getInstance();
+
+    if (ctx_.inFilterContext) {
+        // Delete in reverse order to avoid index shifting issues
+        auto ids = ctx_.filteredTrackIds;
+        for (auto it = ids.rbegin(); it != ids.rend(); ++it)
+            tm.deleteTrack(*it);
+        ctx_.addResult("Deleted " + juce::String(static_cast<int>(ids.size())) + " track(s)");
+        ctx_.filteredTrackIds.clear();
+    } else if (ctx_.currentTrackId >= 0) {
+        tm.deleteTrack(ctx_.currentTrackId);
+        ctx_.addResult("Deleted track");
+        ctx_.currentTrackId = -1;
+    } else {
+        ctx_.setError("No track context for delete");
+        return false;
+    }
+
+    return true;
+}
+
+bool Interpreter::executeDeleteClip(const Params& params) {
+    if (ctx_.currentTrackId < 0) {
+        ctx_.setError("No track context for clip.delete");
+        return false;
+    }
+
+    auto& cm = ClipManager::getInstance();
+    auto clipIds = cm.getClipsOnTrack(ctx_.currentTrackId);
+
+    int index = params.getInt("index", 0);
+    if (index >= 0 && index < static_cast<int>(clipIds.size())) {
+        cm.deleteClip(clipIds[static_cast<size_t>(index)]);
+        ctx_.addResult("Deleted clip at index " + juce::String(index));
+    } else {
+        ctx_.setError("Clip index " + juce::String(index) + " out of range");
+        return false;
+    }
+
+    return true;
+}
+
+bool Interpreter::executeRenameClip(const Params& params) {
+    if (!params.has("name")) {
+        ctx_.setError("clip.rename requires 'name' parameter");
+        return false;
+    }
+
+    juce::String newName(params.get("name"));
+    auto& cm = ClipManager::getInstance();
+
+    if (params.has("index")) {
+        // Rename a specific clip by index on the current track
+        if (ctx_.currentTrackId < 0) {
+            ctx_.setError("No track context for clip.rename with index");
+            return false;
+        }
+        auto clipIds = cm.getClipsOnTrack(ctx_.currentTrackId);
+        int index = params.getInt("index");
+        if (index < 0 || index >= static_cast<int>(clipIds.size())) {
+            ctx_.setError("Clip index " + juce::String(index) + " out of range");
+            return false;
+        }
+        cm.setClipName(clipIds[static_cast<size_t>(index)], newName);
+        ctx_.addResult("Renamed clip at index " + juce::String(index) + " to '" + newName + "'");
+    } else {
+        // Rename all currently selected clips
+        auto& sm = SelectionManager::getInstance();
+        const auto& selected = sm.getSelectedClips();
+        auto singleClip = sm.getSelectedClip();
+
+        if (!selected.empty()) {
+            // Sort clips by start time so {i} numbering follows timeline order
+            std::vector<ClipId> sorted(selected.begin(), selected.end());
+            std::sort(sorted.begin(), sorted.end(), [&](ClipId a, ClipId b) {
+                auto* ca = cm.getClip(a);
+                auto* cb = cm.getClip(b);
+                if (!ca || !cb)
+                    return a < b;
+                return ca->startTime < cb->startTime;
+            });
+
+            int idx = 1;
+            for (auto clipId : sorted) {
+                juce::String name = newName.replace("{i}", juce::String(idx));
+                cm.setClipName(clipId, name);
+                idx++;
+            }
+            ctx_.addResult("Renamed " + juce::String(static_cast<int>(selected.size())) +
+                           " selected clip(s)");
+        } else if (singleClip != INVALID_CLIP_ID) {
+            cm.setClipName(singleClip, newName);
+            ctx_.addResult("Renamed selected clip to '" + newName + "'");
+        } else {
+            ctx_.setError("No clip index provided and no clips selected");
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool Interpreter::executeAddFx(const Params& params) {
+    if (ctx_.currentTrackId < 0) {
+        ctx_.setError("No track context for fx.add");
+        return false;
+    }
+
+    if (!params.has("name")) {
+        ctx_.setError("fx.add requires 'name' parameter");
+        return false;
+    }
+
+    juce::String fxName(params.get("name"));
+    juce::String formatHint(params.get("format"));
+
+    // Strip <alias> token wrapper — resolve at execution time
+    if (fxName.startsWith("<") && fxName.endsWith(">"))
+        fxName = fxName.substring(1, fxName.length() - 1);
+
+    // --- Internal plugin lookup (case-insensitive alias map) ---
+    struct InternalAlias {
+        juce::String pluginId;
+        DeviceType deviceType;
+    };
+    static const std::map<juce::String, InternalAlias> internalAliases = {
+        // Effects
+        {"eq", {"eq", DeviceType::Effect}},
+        {"equaliser", {"eq", DeviceType::Effect}},
+        {"equalizer", {"eq", DeviceType::Effect}},
+        {"compressor", {"compressor", DeviceType::Effect}},
+        {"reverb", {"reverb", DeviceType::Effect}},
+        {"delay", {"delay", DeviceType::Effect}},
+        {"chorus", {"chorus", DeviceType::Effect}},
+        {"phaser", {"phaser", DeviceType::Effect}},
+        {"filter", {"lowpass", DeviceType::Effect}},
+        {"lowpass", {"lowpass", DeviceType::Effect}},
+        {"utility", {"utility", DeviceType::Effect}},
+        {"pitch shift", {"pitchshift", DeviceType::Effect}},
+        {"pitchshift", {"pitchshift", DeviceType::Effect}},
+        {"ir reverb", {"impulseresponse", DeviceType::Effect}},
+        {"impulse response", {"impulseresponse", DeviceType::Effect}},
+        // Instruments
+        {"4osc", {"4osc", DeviceType::Instrument}},
+        {"4osc synth", {"4osc", DeviceType::Instrument}},
+        {"fourosc", {"4osc", DeviceType::Instrument}},
+        {"sampler", {"magdasampler", DeviceType::Instrument}},
+        {"magda sampler", {"magdasampler", DeviceType::Instrument}},
+        {"drum grid", {"drumgrid", DeviceType::Instrument}},
+        {"drumgrid", {"drumgrid", DeviceType::Instrument}},
+        {"drum machine", {"drumgrid", DeviceType::Instrument}},
+        // MIDI devices
+        {"chord engine", {"midichordengine", DeviceType::MIDI}},
+        {"chord", {"midichordengine", DeviceType::MIDI}},
+        {"midichordengine", {"midichordengine", DeviceType::MIDI}},
+        {"arpeggiator", {"arpeggiator", DeviceType::MIDI}},
+        {"arp", {"arpeggiator", DeviceType::MIDI}},
+        // Tone generator
+        {"test tone", {"tone", DeviceType::Effect}},
+        {"tone", {"tone", DeviceType::Effect}},
+    };
+
+    auto lowerName = fxName.toLowerCase();
+    auto aliasIt = internalAliases.find(lowerName);
+    if (aliasIt != internalAliases.end()) {
+        DeviceInfo device;
+        device.name = fxName;
+        device.pluginId = aliasIt->second.pluginId;
+        device.format = PluginFormat::Internal;
+        device.deviceType = aliasIt->second.deviceType;
+        device.isInstrument = (aliasIt->second.deviceType == DeviceType::Instrument);
+
+        auto deviceId = TrackManager::getInstance().addDeviceToTrack(ctx_.currentTrackId, device);
+        if (deviceId == INVALID_DEVICE_ID) {
+            ctx_.setError("Failed to add internal FX '" + fxName + "' to track");
+            return false;
+        }
+        ctx_.addResult("Added internal FX '" + fxName + "'");
+        return true;
+    }
+
+    // --- External plugin lookup via KnownPluginList ---
+    auto* engine = TrackManager::getInstance().getAudioEngine();
+    if (!engine) {
+        ctx_.setError("Audio engine not available");
+        return false;
+    }
+
+    auto* teWrapper = dynamic_cast<TracktionEngineWrapper*>(engine);
+    if (!teWrapper) {
+        ctx_.setError("Engine does not support plugin scanning");
+        return false;
+    }
+
+    const auto& knownPlugins = teWrapper->getKnownPluginList();
+    const juce::PluginDescription* bestMatch = nullptr;
+
+    DBG("DSL executeAddFx: looking for plugin fxName=\"" + fxName + "\"");
+    for (const auto& desc : knownPlugins.getTypes()) {
+        // Match by exact plugin name or generated alias (e.g. "pro_q_3" matches "Pro-Q 3")
+        auto alias = magda::pluginNameToAlias(desc.name);
+        bool nameMatch = desc.name.equalsIgnoreCase(fxName) || alias.equalsIgnoreCase(fxName);
+        DBG("  comparing: desc.name=\"" + desc.name + "\" alias=\"" + alias +
+            "\" match=" + juce::String(nameMatch ? "YES" : "no"));
+        if (nameMatch) {
+            // Filter by format hint if provided
+            if (formatHint.isNotEmpty()) {
+                auto descFormat = desc.pluginFormatName.toLowerCase();
+                if (!descFormat.contains(formatHint.toLowerCase()))
+                    continue;
+            }
+            bestMatch = &desc;
+            break;
+        }
+    }
+
+    if (!bestMatch) {
+        ctx_.setError("FX plugin '" + fxName + "' not found (not internal or in scanned plugins)");
+        return false;
+    }
+
+    // Copy fields before addDeviceToTrack — loading the plugin can mutate the
+    // KnownPluginList, invalidating the bestMatch pointer.
+    DeviceInfo device;
+    device.name = bestMatch->name;
+    device.pluginId = bestMatch->createIdentifierString();
+    device.manufacturer = bestMatch->manufacturerName;
+    device.uniqueId = bestMatch->createIdentifierString();
+    device.fileOrIdentifier = bestMatch->fileOrIdentifier;
+    device.isInstrument = bestMatch->isInstrument;
+
+    juce::String matchedFormat = bestMatch->pluginFormatName;
+    juce::String matchedName = bestMatch->name;
+    juce::String matchedManufacturer = bestMatch->manufacturerName;
+
+    if (matchedFormat == "VST3")
+        device.format = PluginFormat::VST3;
+    else if (matchedFormat == "AudioUnit" || matchedFormat == "AU")
+        device.format = PluginFormat::AU;
+    else if (matchedFormat == "VST")
+        device.format = PluginFormat::VST;
+    else
+        device.format = PluginFormat::VST3;
+
+    bestMatch = nullptr;  // no longer safe to dereference
+
+    auto deviceId = TrackManager::getInstance().addDeviceToTrack(ctx_.currentTrackId, device);
+    if (deviceId == INVALID_DEVICE_ID) {
+        ctx_.setError("Failed to add FX '" + fxName + "' to track");
+        return false;
+    }
+
+    // If the track was named with the alias form, rename it to the real plugin name.
+    auto& tm = TrackManager::getInstance();
+    if (auto* trackInfo = tm.getTrack(ctx_.currentTrackId)) {
+        if (trackInfo->name.equalsIgnoreCase(fxName) && !fxName.equalsIgnoreCase(matchedName))
+            tm.setTrackName(ctx_.currentTrackId, matchedName);
+    }
+
+    ctx_.addResult("Added " + matchedFormat + " FX '" + matchedName + "' by " +
+                   matchedManufacturer);
+    return true;
+}
+
+bool Interpreter::executeForEach(Tokenizer& tok) {
+    if (!ctx_.inFilterContext) {
+        ctx_.setError("for_each can only be used in a filter context");
+        return false;
+    }
+
+    if (ctx_.filteredTrackIds.empty()) {
+        // Skip the body — consume until matching closing paren
+        if (!tok.expect(TokenType::LPAREN)) {
+            ctx_.setError("Expected '(' after 'for_each'");
+            return false;
+        }
+        int depth = 1;
+        while (depth > 0 && tok.hasMore()) {
+            Token t = tok.next();
+            if (t.is(TokenType::LPAREN))
+                depth++;
+            else if (t.is(TokenType::RPAREN))
+                depth--;
+        }
+        ctx_.addResult("for_each: no tracks matched filter");
+        return true;
+    }
+
+    if (!tok.expect(TokenType::LPAREN)) {
+        ctx_.setError("Expected '(' after 'for_each'");
+        return false;
+    }
+
+    // Save tokenizer position at the start of the chain inside for_each(...)
+    auto savedPos = tok.savePosition();
+    int savedTrackId = ctx_.currentTrackId;
+    bool wasInFilterContext = ctx_.inFilterContext;
+
+    // Exit filter context so inner methods operate on single currentTrackId
+    ctx_.inFilterContext = false;
+
+    int successCount = 0;
+
+    for (size_t i = 0; i < ctx_.filteredTrackIds.size(); ++i) {
+        ctx_.currentTrackId = ctx_.filteredTrackIds[i];
+
+        if (i > 0)
+            tok.restorePosition(savedPos);
+
+        if (!parseMethodChain(tok)) {
+            ctx_.currentTrackId = savedTrackId;
+            ctx_.inFilterContext = wasInFilterContext;
+            return false;
+        }
+
+        successCount++;
+    }
+
+    // After the loop, tokenizer is positioned after the chain — consume the closing ')'
+    if (!tok.expect(TokenType::RPAREN)) {
+        ctx_.setError("Expected ')' after for_each body");
+        ctx_.currentTrackId = savedTrackId;
+        ctx_.inFilterContext = wasInFilterContext;
+        return false;
+    }
+
+    ctx_.currentTrackId = savedTrackId;
+    ctx_.inFilterContext = wasInFilterContext;
+    ctx_.addResult("for_each: applied to " + juce::String(successCount) + " track(s)");
+    return true;
+}
+
+bool Interpreter::executeSelect() {
+    if (ctx_.inFilterContext) {
+        // Select first matching track
+        if (!ctx_.filteredTrackIds.empty()) {
+            SelectionManager::getInstance().selectTrack(ctx_.filteredTrackIds.front());
+            ctx_.addResult("Selected track");
+        } else {
+            ctx_.addResult("No tracks matched filter");
+        }
+    } else if (ctx_.currentTrackId >= 0) {
+        SelectionManager::getInstance().selectTrack(ctx_.currentTrackId);
+        ctx_.addResult("Selected track");
+    } else {
+        ctx_.setError("No track context for select");
+        return false;
+    }
+    return true;
+}
+
+bool Interpreter::executeSelectClips(Tokenizer& tok) {
+    // Parse: (clip.field op value)
+    if (!tok.expect(TokenType::LPAREN)) {
+        ctx_.setError("Expected '(' after 'clips.select'");
+        return false;
+    }
+
+    if (!tok.expect("clip")) {
+        ctx_.setError("Expected 'clip' in clips.select condition");
+        return false;
+    }
+    if (!tok.expect(TokenType::DOT)) {
+        ctx_.setError("Expected '.' after 'clip'");
+        return false;
+    }
+
+    Token field = tok.next();
+    if (field.type != TokenType::IDENTIFIER) {
+        ctx_.setError("Expected field name after 'clip.'");
+        return false;
+    }
+
+    Token op = tok.next();
+    if (op.type != TokenType::EQUALS_EQUALS && op.type != TokenType::NOT_EQUALS &&
+        op.type != TokenType::GREATER && op.type != TokenType::GREATER_EQUALS &&
+        op.type != TokenType::LESS && op.type != TokenType::LESS_EQUALS) {
+        ctx_.setError("Expected comparison operator in clips.select condition");
+        return false;
+    }
+
+    std::string valueStr;
+    if (!parseValue(tok, valueStr))
+        return false;
+
+    if (!tok.expect(TokenType::RPAREN)) {
+        ctx_.setError("Expected ')' after clips.select condition");
+        return false;
+    }
+
+    // Determine if this is a string or numeric field
+    bool isStringField = (field.value == "name" || field.value == "type");
+
+    // Get tempo for bar/time conversions
+    double bpm = 120.0;
+    auto* engine = TrackManager::getInstance().getAudioEngine();
+    if (engine)
+        bpm = engine->getTempo();
+    double secondsPerBar = 4.0 * 60.0 / bpm;
+
+    double numValue = isStringField ? 0.0 : std::atof(valueStr.c_str());
+
+    // Numeric comparator
+    auto compareNum = [&](double clipVal) -> bool {
+        if (op.type == TokenType::EQUALS_EQUALS)
+            return std::abs(clipVal - numValue) < 0.001;
+        if (op.type == TokenType::NOT_EQUALS)
+            return std::abs(clipVal - numValue) >= 0.001;
+        if (op.type == TokenType::GREATER)
+            return clipVal > numValue;
+        if (op.type == TokenType::GREATER_EQUALS)
+            return clipVal >= numValue;
+        if (op.type == TokenType::LESS)
+            return clipVal < numValue;
+        if (op.type == TokenType::LESS_EQUALS)
+            return clipVal <= numValue;
+        return false;
+    };
+
+    // String comparator (== and != only, case-insensitive contains for ==)
+    auto compareStr = [&](const juce::String& clipStr) -> bool {
+        if (op.type == TokenType::EQUALS_EQUALS)
+            return clipStr.equalsIgnoreCase(juce::String(valueStr));
+        if (op.type == TokenType::NOT_EQUALS)
+            return !clipStr.equalsIgnoreCase(juce::String(valueStr));
+        return false;
+    };
+
+    auto& cm = ClipManager::getInstance();
+
+    // Resolve a clip field to either a numeric or string match
+    auto matchClip = [&](const ClipInfo* clip) -> bool {
+        if (isStringField) {
+            juce::String strVal;
+            if (field.value == "name")
+                strVal = clip->name;
+            else if (field.value == "type")
+                strVal = (clip->type == ClipType::Audio) ? "audio" : "midi";
+            return compareStr(strVal);
+        }
+
+        // Numeric fields
+        double val = 0.0;
+        if (field.value == "length_bars")
+            val = clip->length / secondsPerBar;
+        else if (field.value == "start_bar")
+            val = (clip->startTime / secondsPerBar) + 1.0;
+        else if (field.value == "length")
+            val = clip->length;
+        else if (field.value == "start")
+            val = clip->startTime;
+        else if (field.value == "start_beats")
+            val = clip->startBeats;
+        else if (field.value == "id")
+            val = static_cast<double>(clip->id);
+        else if (field.value == "track_id")
+            val = static_cast<double>(clip->trackId);
+        else {
+            ctx_.setError("Unknown clip field: " + juce::String(field.value));
+            return false;
+        }
+        return compareNum(val);
+    };
+
+    auto matchOnTrack = [&](int trackId) {
+        auto clipIds = cm.getClipsOnTrack(trackId);
+        std::unordered_set<ClipId> matched;
+
+        for (auto clipId : clipIds) {
+            auto* clip = cm.getClip(clipId);
+            if (!clip)
+                continue;
+            if (matchClip(clip))
+                matched.insert(clipId);
+        }
+        return matched;
+    };
+
+    std::unordered_set<ClipId> allMatched;
+
+    if (ctx_.inFilterContext) {
+        for (int trackId : ctx_.filteredTrackIds) {
+            auto m = matchOnTrack(trackId);
+            allMatched.insert(m.begin(), m.end());
+        }
+    } else if (ctx_.currentTrackId >= 0) {
+        allMatched = matchOnTrack(ctx_.currentTrackId);
+    } else {
+        auto& tm = TrackManager::getInstance();
+        for (const auto& track : tm.getTracks()) {
+            auto m = matchOnTrack(track.id);
+            allMatched.insert(m.begin(), m.end());
+        }
+    }
+
+    if (ctx_.hasError)
+        return false;
+
+    if (allMatched.empty()) {
+        ctx_.addResult("No clips matched the criteria");
+    } else if (allMatched.size() == 1) {
+        SelectionManager::getInstance().selectClip(*allMatched.begin());
+        ctx_.addResult("Selected 1 clip");
+    } else {
+        SelectionManager::getInstance().selectClips(allMatched);
+        ctx_.addResult("Selected " + juce::String(static_cast<int>(allMatched.size())) + " clips");
+    }
+
+    return true;
+}
+
+TrackType Interpreter::parseTrackType(const Params& params) {
+    if (!params.has("type"))
+        return TrackType::Audio;
+
+    std::string typeStr = params.get("type");
+    if (typeStr == "group")
+        return TrackType::Group;
+    if (typeStr == "aux")
+        return TrackType::Aux;
+    return TrackType::Audio;
+}
+
+int Interpreter::findTrackByName(const juce::String& name) const {
+    auto& tm = TrackManager::getInstance();
+    for (const auto& track : tm.getTracks()) {
+        if (track.name.equalsIgnoreCase(name))
+            return track.id;
+    }
+    return -1;
+}
+
+double Interpreter::barsToTime(double bar) const {
+    // Convert 1-based bar number to seconds
+    double bpm = 120.0;  // fallback
+    auto* engine = TrackManager::getInstance().getAudioEngine();
+    if (engine)
+        bpm = engine->getTempo();
+
+    constexpr double beatsPerBar = 4.0;
+    return (bar - 1.0) * beatsPerBar * 60.0 / bpm;
+}
+
+// ============================================================================
+// State Snapshot
+// ============================================================================
+
+juce::String Interpreter::buildStateSnapshot() {
+    auto& tm = TrackManager::getInstance();
+
+    auto* root = new juce::DynamicObject();
+
+    // Tracks — lightweight: just id, name, type
+    juce::Array<juce::var> tracksArray;
+    int index = 1;
+    for (const auto& track : tm.getTracks()) {
+        auto* trackObj = new juce::DynamicObject();
+        trackObj->setProperty("id", index);
+        trackObj->setProperty("name", track.name);
+        trackObj->setProperty("type", juce::String(getTrackTypeName(track.type)));
+        tracksArray.add(juce::var(trackObj));
+        index++;
+    }
+    root->setProperty("tracks", tracksArray);
+    root->setProperty("track_count", tm.getNumTracks());
+
+    // Current selection context
+    auto& sm = SelectionManager::getInstance();
+    auto selTrack = sm.getSelectedTrack();
+    if (selTrack != INVALID_TRACK_ID) {
+        // Find 1-based index for the selected track
+        int selIndex = 1;
+        for (const auto& track : tm.getTracks()) {
+            if (track.id == selTrack)
+                break;
+            selIndex++;
+        }
+        root->setProperty("selected_track_id", selIndex);
+    }
+
+    // Selected clip context
+    auto& cm = ClipManager::getInstance();
+    auto selClip = sm.getSelectedClip();
+    if (selClip != INVALID_CLIP_ID) {
+        auto* clip = cm.getClip(selClip);
+        if (clip) {
+            auto clipIds = cm.getClipsOnTrack(clip->trackId);
+            int clipIdx = 1;
+            for (auto cid : clipIds) {
+                if (cid == selClip)
+                    break;
+                clipIdx++;
+            }
+            root->setProperty("selected_clip_index", clipIdx);
+            int ownerIdx = 1;
+            for (const auto& t : tm.getTracks()) {
+                if (t.id == clip->trackId)
+                    break;
+                ownerIdx++;
+            }
+            root->setProperty("selected_clip_track_id", ownerIdx);
+        }
+    }
+
+    return juce::JSON::toString(juce::var(root), true);
+}
+
+// ============================================================================
+// Note Name Parsing
+// ============================================================================
+
+int Interpreter::parseNoteName(const std::string& name) {
+    return music::parseNoteName(name);
+}
+
+// ============================================================================
+// Helper: Get Selected Clip
+// ============================================================================
+
+ClipId Interpreter::getSelectedClipId() const {
+    // Prefer clip set during current DSL execution (e.g. by clip.new or clips.select)
+    if (ctx_.currentClipId >= 0)
+        return ctx_.currentClipId;
+
+    // Fall back to UI selection
+    auto& sm = SelectionManager::getInstance();
+    auto clipId = sm.getSelectedClip();
+    if (clipId != INVALID_CLIP_ID)
+        return clipId;
+
+    // Also check multi-selection — if exactly one clip selected, use it
+    const auto& selected = sm.getSelectedClips();
+    if (selected.size() == 1)
+        return *selected.begin();
+
+    // Fall back to the first clip on the current track
+    if (ctx_.currentTrackId >= 0) {
+        auto& cm = ClipManager::getInstance();
+        auto clips = cm.getClipsOnTrack(ctx_.currentTrackId);
+        if (!clips.empty())
+            return clips.front();
+    }
+
+    return INVALID_CLIP_ID;
+}
+
+// ============================================================================
+// Helper: Ensure Note Selection
+// ============================================================================
+
+bool Interpreter::ensureNoteSelection() {
+    auto& sm = SelectionManager::getInstance();
+    if (sm.getNoteSelection().isValid())
+        return true;
+
+    // No notes selected — try to auto-select all notes in the current clip
+    auto clipId = getSelectedClipId();
+    if (clipId == INVALID_CLIP_ID)
+        return false;
+
+    auto& cm = ClipManager::getInstance();
+    auto* clip = cm.getClip(clipId);
+    if (!clip || clip->midiNotes.empty())
+        return false;
+
+    std::vector<size_t> allIndices;
+    allIndices.reserve(clip->midiNotes.size());
+    for (size_t i = 0; i < clip->midiNotes.size(); i++)
+        allIndices.push_back(i);
+
+    sm.selectNotes(clipId, allIndices);
+    return sm.getNoteSelection().isValid();
+}
+
+// ============================================================================
+// Note Operation Methods
+// ============================================================================
+
+bool Interpreter::executeSelectNotes(Tokenizer& tok) {
+    // Parse: (note.field op value)
+    if (!tok.expect(TokenType::LPAREN)) {
+        ctx_.setError("Expected '(' after 'notes.select'");
+        return false;
+    }
+
+    if (!tok.expect("note")) {
+        ctx_.setError("Expected 'note' in notes.select condition");
+        return false;
+    }
+    if (!tok.expect(TokenType::DOT)) {
+        ctx_.setError("Expected '.' after 'note'");
+        return false;
+    }
+
+    Token field = tok.next();
+    if (field.type != TokenType::IDENTIFIER) {
+        ctx_.setError("Expected field name after 'note.'");
+        return false;
+    }
+
+    Token op = tok.next();
+    if (op.type != TokenType::EQUALS_EQUALS && op.type != TokenType::NOT_EQUALS &&
+        op.type != TokenType::GREATER && op.type != TokenType::GREATER_EQUALS &&
+        op.type != TokenType::LESS && op.type != TokenType::LESS_EQUALS) {
+        ctx_.setError("Expected comparison operator in notes.select condition");
+        return false;
+    }
+
+    Token value = tok.next();
+    if (value.type != TokenType::NUMBER && value.type != TokenType::IDENTIFIER &&
+        value.type != TokenType::STRING) {
+        ctx_.setError("Expected value in notes.select condition");
+        return false;
+    }
+
+    if (!tok.expect(TokenType::RPAREN)) {
+        ctx_.setError("Expected ')' after notes.select condition");
+        return false;
+    }
+
+    // Get the selected clip
+    auto clipId = getSelectedClipId();
+    if (clipId == INVALID_CLIP_ID) {
+        ctx_.setError("No clip selected for notes.select");
+        return false;
+    }
+
+    auto& cm = ClipManager::getInstance();
+    auto* clip = cm.getClip(clipId);
+    if (!clip) {
+        ctx_.setError("Selected clip not found");
+        return false;
+    }
+
+    // Resolve value — for pitch field, try note name parsing
+    double numValue = 0.0;
+    if (field.value == "pitch") {
+        int midiNote = parseNoteName(value.value);
+        if (midiNote < 0) {
+            ctx_.setError("Invalid note name or MIDI number: " + juce::String(value.value));
+            return false;
+        }
+        numValue = static_cast<double>(midiNote);
+    } else {
+        numValue = std::atof(value.value.c_str());
+    }
+
+    // Comparator
+    auto compare = [&](double noteVal) -> bool {
+        if (op.type == TokenType::EQUALS_EQUALS)
+            return std::abs(noteVal - numValue) < 0.001;
+        if (op.type == TokenType::NOT_EQUALS)
+            return std::abs(noteVal - numValue) >= 0.001;
+        if (op.type == TokenType::GREATER)
+            return noteVal > numValue;
+        if (op.type == TokenType::GREATER_EQUALS)
+            return noteVal >= numValue;
+        if (op.type == TokenType::LESS)
+            return noteVal < numValue;
+        if (op.type == TokenType::LESS_EQUALS)
+            return noteVal <= numValue;
+        return false;
+    };
+
+    // Match notes
+    std::vector<size_t> matched;
+    for (size_t i = 0; i < clip->midiNotes.size(); i++) {
+        const auto& note = clip->midiNotes[i];
+        double noteVal = 0.0;
+
+        if (field.value == "pitch")
+            noteVal = static_cast<double>(note.noteNumber);
+        else if (field.value == "velocity")
+            noteVal = static_cast<double>(note.velocity);
+        else if (field.value == "start_beat")
+            noteVal = note.startBeat;
+        else if (field.value == "length_beats")
+            noteVal = note.lengthBeats;
+        else {
+            ctx_.setError("Unknown note field: " + juce::String(field.value));
+            return false;
+        }
+
+        if (compare(noteVal))
+            matched.push_back(i);
+    }
+
+    auto& sm = SelectionManager::getInstance();
+    if (matched.empty()) {
+        sm.clearNoteSelection();
+        ctx_.addResult("No notes matched the criteria");
+    } else {
+        sm.selectNotes(clipId, matched);
+        ctx_.addResult("Selected " + juce::String(static_cast<int>(matched.size())) + " note(s)");
+    }
+
+    return true;
+}
+
+bool Interpreter::executeAddNote(const Params& params) {
+    auto clipId = getSelectedClipId();
+    if (clipId == INVALID_CLIP_ID) {
+        ctx_.setError("No clip selected for notes.add");
+        return false;
+    }
+
+    // Parse pitch (required)
+    if (!params.has("pitch")) {
+        ctx_.setError("notes.add requires 'pitch' parameter");
+        return false;
+    }
+
+    int noteNumber = parseNoteName(params.get("pitch"));
+    if (noteNumber < 0 || noteNumber > 127) {
+        ctx_.setError("Invalid pitch: " + juce::String(params.get("pitch")));
+        return false;
+    }
+
+    double beat = params.getFloat("beat", 0.0);
+    double length = params.getFloat("length", 1.0);
+    int velocity = params.getInt("velocity", 100);
+
+    UndoManager::getInstance().executeCommand(
+        std::make_unique<AddMidiNoteCommand>(clipId, beat, noteNumber, length, velocity));
+
+    ctx_.addResult("Added note (pitch=" + juce::String(noteNumber) +
+                   ", beat=" + juce::String(beat, 2) + ", length=" + juce::String(length, 2) +
+                   ", velocity=" + juce::String(velocity) + ")");
+    return true;
+}
+
+bool Interpreter::resolveChordNotes(const Params& params, std::vector<int>& outNotes) {
+    if (!params.has("root")) {
+        ctx_.setError("notes.add_chord requires 'root' parameter");
+        return false;
+    }
+    if (!params.has("quality")) {
+        ctx_.setError("notes.add_chord requires 'quality' parameter");
+        return false;
+    }
+
+    juce::String error;
+    if (!music::resolveChordNotes(params.get("root"), params.get("quality"),
+                                  params.getInt("inversion", 0), outNotes, error)) {
+        ctx_.setError(error);
+        return false;
+    }
+    return true;
+}
+
+bool Interpreter::executeAddChord(const Params& params) {
+    auto clipId = getSelectedClipId();
+    if (clipId == INVALID_CLIP_ID) {
+        ctx_.setError("No clip selected for notes.add_chord");
+        return false;
+    }
+
+    std::vector<int> midiNotes;
+    if (!resolveChordNotes(params, midiNotes))
+        return false;
+
+    double beat = params.getFloat("beat", 0.0);
+    double length = params.getFloat("length", 1.0);
+    int velocity = params.getInt("velocity", 100);
+    std::string quality = params.get("quality");
+
+    // Build MidiNote objects
+    std::vector<MidiNote> notes;
+    juce::StringArray noteNames;
+    for (int n : midiNotes) {
+        MidiNote mn;
+        mn.noteNumber = n;
+        mn.startBeat = beat;
+        mn.lengthBeats = length;
+        mn.velocity = velocity;
+        notes.push_back(mn);
+        noteNames.add(juce::MidiMessage::getMidiNoteName(n, true, true, 4));
+    }
+
+    UndoManager::getInstance().executeCommand(std::make_unique<AddMultipleMidiNotesCommand>(
+        clipId, std::move(notes),
+        "Add " + juce::String(quality) + " chord at beat " + juce::String(beat, 2)));
+
+    ctx_.addResult("Added " + juce::String(quality) + " chord [" + noteNames.joinIntoString(", ") +
+                   "] at beat " + juce::String(beat, 2));
+    return true;
+}
+
+bool Interpreter::executeAddArpeggio(const Params& params) {
+    auto clipId = getSelectedClipId();
+    if (clipId == INVALID_CLIP_ID) {
+        ctx_.setError("No clip selected for notes.add_arpeggio");
+        return false;
+    }
+
+    std::vector<int> midiNotes;
+    if (!resolveChordNotes(params, midiNotes))
+        return false;
+
+    double beat = params.getFloat("beat", 0.0);
+    double step = params.getFloat("step", 0.5);
+    double noteLength = params.has("note_length") ? params.getFloat("note_length") : step;
+    int velocity = params.getInt("velocity", 100);
+    std::string pattern = params.get("pattern");
+    if (pattern.empty())
+        pattern = "up";
+    std::string quality = params.get("quality");
+
+    // Validate timing parameters to avoid infinite loops
+    if (step <= 0.0) {
+        ctx_.setError("notes.add_arpeggio: step must be > 0");
+        return false;
+    }
+    if (noteLength <= 0.0) {
+        ctx_.setError("notes.add_arpeggio: note_length must be > 0");
+        return false;
+    }
+    if (params.has("beats") && params.getFloat("beats") <= 0.0) {
+        ctx_.setError("notes.add_arpeggio: beats must be > 0");
+        return false;
+    }
+
+    // Sort pitches ascending for pattern application
+    std::sort(midiNotes.begin(), midiNotes.end());
+
+    // Apply pattern ordering
+    std::vector<int> ordered;
+    if (pattern == "down") {
+        ordered.assign(midiNotes.rbegin(), midiNotes.rend());
+    } else if (pattern == "updown") {
+        ordered = midiNotes;
+        // Add descending without repeating top and bottom
+        for (int i = static_cast<int>(midiNotes.size()) - 2; i > 0; --i)
+            ordered.push_back(midiNotes[static_cast<size_t>(i)]);
+    } else {
+        // "up" (default)
+        ordered = midiNotes;
+    }
+
+    // Determine fill boundary
+    // beats=N fills exactly N beats; fill=true fills the entire clip
+    bool fill = params.has("beats") || params.getBool("fill", false);
+    double fillBeats = 0.0;
+    if (params.has("beats")) {
+        fillBeats = beat + params.getFloat("beats");
+    } else if (fill) {
+        auto* clip = ClipManager::getInstance().getClip(clipId);
+        if (clip) {
+            double bpm = 120.0;
+            auto* engine = TrackManager::getInstance().getAudioEngine();
+            if (engine)
+                bpm = engine->getTempo();
+            fillBeats = clip->length * bpm / 60.0;
+        }
+    }
+
+    // Build MidiNote objects with sequential beat offsets
+    std::vector<MidiNote> notes;
+    juce::StringArray noteNames;
+    double currentBeat = beat;
+    size_t idx = 0;
+    size_t count = fill ? std::numeric_limits<size_t>::max() : ordered.size();
+    while (idx < count) {
+        if (fill && currentBeat >= fillBeats)
+            break;
+        int n = ordered[idx % ordered.size()];
+        MidiNote mn;
+        mn.noteNumber = n;
+        mn.startBeat = currentBeat;
+        mn.lengthBeats = noteLength;
+        mn.velocity = velocity;
+        notes.push_back(mn);
+        noteNames.add(juce::MidiMessage::getMidiNoteName(n, true, true, 4));
+        currentBeat += step;
+        idx++;
+    }
+
+    UndoManager::getInstance().executeCommand(std::make_unique<AddMultipleMidiNotesCommand>(
+        clipId, std::move(notes),
+        "Add " + juce::String(quality) + " arpeggio at beat " + juce::String(beat, 2)));
+
+    ctx_.addResult("Added " + juce::String(quality) + " arpeggio (" + juce::String(pattern) +
+                   ") [" + noteNames.joinIntoString(", ") + "] at beat " + juce::String(beat, 2));
+    return true;
+}
+
+bool Interpreter::executeDeleteNotes() {
+    if (!ensureNoteSelection()) {
+        ctx_.setError("No notes selected for notes.delete");
+        return false;
+    }
+
+    auto& sm = SelectionManager::getInstance();
+    const auto& noteSel = sm.getNoteSelection();
+
+    UndoManager::getInstance().executeCommand(
+        std::make_unique<DeleteMultipleMidiNotesCommand>(noteSel.clipId, noteSel.noteIndices));
+
+    int count = static_cast<int>(noteSel.noteIndices.size());
+    sm.clearNoteSelection();
+    ctx_.addResult("Deleted " + juce::String(count) + " note(s)");
+    return true;
+}
+
+bool Interpreter::executeTranspose(const Params& params) {
+    int semitones = params.getInt("semitones", 0);
+    if (semitones == 0) {
+        ctx_.addResult("Transpose by 0 semitones (no change)");
+        return true;
+    }
+
+    if (!ensureNoteSelection()) {
+        ctx_.setError("No notes selected for notes.transpose");
+        return false;
+    }
+
+    auto& sm = SelectionManager::getInstance();
+    const auto& noteSel = sm.getNoteSelection();
+
+    auto& cm = ClipManager::getInstance();
+    auto* clip = cm.getClip(noteSel.clipId);
+    if (!clip) {
+        ctx_.setError("Clip not found for notes.transpose");
+        return false;
+    }
+
+    std::vector<MoveMultipleMidiNotesCommand::NoteMove> moves;
+    for (auto idx : noteSel.noteIndices) {
+        if (idx < clip->midiNotes.size()) {
+            const auto& note = clip->midiNotes[idx];
+            int newNote = juce::jlimit(0, 127, note.noteNumber + semitones);
+            moves.push_back({idx, note.startBeat, newNote});
+        }
+    }
+
+    if (!moves.empty()) {
+        UndoManager::getInstance().executeCommand(
+            std::make_unique<MoveMultipleMidiNotesCommand>(noteSel.clipId, std::move(moves)));
+    }
+
+    ctx_.addResult("Transposed " + juce::String(static_cast<int>(noteSel.noteIndices.size())) +
+                   " note(s) by " + juce::String(semitones) + " semitones");
+    return true;
+}
+
+bool Interpreter::executeSetPitch(const Params& params) {
+    if (!params.has("pitch")) {
+        ctx_.setError("notes.set_pitch requires 'pitch' parameter");
+        return false;
+    }
+
+    int targetPitch = parseNoteName(params.get("pitch"));
+    if (targetPitch < 0 || targetPitch > 127) {
+        ctx_.setError("Invalid pitch: " + juce::String(params.get("pitch")));
+        return false;
+    }
+
+    if (!ensureNoteSelection()) {
+        ctx_.setError("No notes selected for notes.set_pitch");
+        return false;
+    }
+
+    auto& sm = SelectionManager::getInstance();
+    const auto& noteSel = sm.getNoteSelection();
+
+    auto& cm = ClipManager::getInstance();
+    auto* clip = cm.getClip(noteSel.clipId);
+    if (!clip) {
+        ctx_.setError("Clip not found for notes.set_pitch");
+        return false;
+    }
+
+    std::vector<MoveMultipleMidiNotesCommand::NoteMove> moves;
+    for (auto idx : noteSel.noteIndices) {
+        if (idx < clip->midiNotes.size()) {
+            const auto& note = clip->midiNotes[idx];
+            moves.push_back({idx, note.startBeat, targetPitch});
+        }
+    }
+
+    if (!moves.empty()) {
+        UndoManager::getInstance().executeCommand(
+            std::make_unique<MoveMultipleMidiNotesCommand>(noteSel.clipId, std::move(moves)));
+    }
+
+    ctx_.addResult("Set pitch to " + juce::String(params.get("pitch")) + " on " +
+                   juce::String(static_cast<int>(noteSel.noteIndices.size())) + " note(s)");
+    return true;
+}
+
+bool Interpreter::executeSetVelocity(const Params& params) {
+    int velocity = params.getInt("value", 100);
+    velocity = juce::jlimit(0, 127, velocity);
+
+    if (!ensureNoteSelection()) {
+        ctx_.setError("No notes selected for notes.set_velocity");
+        return false;
+    }
+
+    auto& sm = SelectionManager::getInstance();
+    const auto& noteSel = sm.getNoteSelection();
+
+    std::vector<std::pair<size_t, int>> noteVelocities;
+    for (auto idx : noteSel.noteIndices)
+        noteVelocities.emplace_back(idx, velocity);
+
+    UndoManager::getInstance().executeCommand(std::make_unique<SetMultipleNoteVelocitiesCommand>(
+        noteSel.clipId, std::move(noteVelocities)));
+
+    ctx_.addResult("Set velocity to " + juce::String(velocity) + " on " +
+                   juce::String(static_cast<int>(noteSel.noteIndices.size())) + " note(s)");
+    return true;
+}
+
+bool Interpreter::executeQuantize(const Params& params) {
+    double grid = params.getFloat("grid", 0.25);
+
+    if (!ensureNoteSelection()) {
+        ctx_.setError("No notes selected for notes.quantize");
+        return false;
+    }
+
+    auto& sm = SelectionManager::getInstance();
+    const auto& noteSel = sm.getNoteSelection();
+
+    UndoManager::getInstance().executeCommand(std::make_unique<QuantizeMidiNotesCommand>(
+        noteSel.clipId, noteSel.noteIndices, grid, QuantizeMode::StartOnly));
+
+    juce::String gridName;
+    if (std::abs(grid - 0.25) < 0.001)
+        gridName = "16th notes";
+    else if (std::abs(grid - 0.5) < 0.001)
+        gridName = "8th notes";
+    else if (std::abs(grid - 1.0) < 0.001)
+        gridName = "quarter notes";
+    else
+        gridName = juce::String(grid, 2) + " beats";
+
+    ctx_.addResult("Quantized " + juce::String(static_cast<int>(noteSel.noteIndices.size())) +
+                   " note(s) to " + gridName);
+    return true;
+}
+
+bool Interpreter::executeResizeNotes(const Params& params) {
+    double length = params.getFloat("length", 1.0);
+    if (length <= 0.0) {
+        ctx_.setError("Note length must be positive");
+        return false;
+    }
+
+    if (!ensureNoteSelection()) {
+        ctx_.setError("No notes selected for notes.resize");
+        return false;
+    }
+
+    auto& sm = SelectionManager::getInstance();
+    const auto& noteSel = sm.getNoteSelection();
+
+    std::vector<std::pair<size_t, double>> noteLengths;
+    for (auto idx : noteSel.noteIndices)
+        noteLengths.emplace_back(idx, length);
+
+    UndoManager::getInstance().executeCommand(
+        std::make_unique<ResizeMultipleMidiNotesCommand>(noteSel.clipId, std::move(noteLengths)));
+
+    ctx_.addResult("Resized " + juce::String(static_cast<int>(noteSel.noteIndices.size())) +
+                   " note(s) to " + juce::String(length, 2) + " beats");
+    return true;
+}
+
+// ============================================================================
+// Groove Commands
+// ============================================================================
+
+bool Interpreter::parseGrooveStatement(Tokenizer& tok) {
+    tok.next();  // consume 'groove'
+
+    if (!tok.peek().is(TokenType::DOT)) {
+        ctx_.setError("Expected '.' after 'groove'");
+        return false;
+    }
+    tok.next();  // consume '.'
+
+    Token method = tok.next();
+    if (method.type != TokenType::IDENTIFIER) {
+        ctx_.setError("Expected method name after 'groove.'");
+        return false;
+    }
+
+    // groove.list() — no params
+    if (method.value == "list") {
+        if (!tok.expect(TokenType::LPAREN) || !tok.expect(TokenType::RPAREN)) {
+            ctx_.setError("Expected '()' after 'groove.list'");
+            return false;
+        }
+        return executeGrooveList();
+    }
+
+    if (!tok.expect(TokenType::LPAREN)) {
+        ctx_.setError("Expected '(' after 'groove." + juce::String(method.value) + "'");
+        return false;
+    }
+
+    Params params;
+    if (!parseParams(tok, params))
+        return false;
+
+    if (!tok.expect(TokenType::RPAREN)) {
+        ctx_.setError("Expected ')' after groove parameters");
+        return false;
+    }
+
+    if (method.value == "new")
+        return executeGrooveNew(params);
+    else if (method.value == "extract")
+        return executeGrooveExtract(params);
+    else if (method.value == "set")
+        return executeGrooveSet(params);
+    else {
+        ctx_.setError("Unknown groove method: " + juce::String(method.value));
+        return false;
+    }
+}
+
+// groove.new(name="My Swing", notesPerBeat=4, shifts="0.0,0.15,-0.05,0.4", parameterized=true)
+bool Interpreter::executeGrooveNew(const Params& params) {
+    auto name = params.get("name");
+    if (name.empty()) {
+        ctx_.setError("groove.new requires 'name' parameter");
+        return false;
+    }
+
+    auto shiftsStr = params.get("shifts");
+    if (shiftsStr.empty()) {
+        ctx_.setError("groove.new requires 'shifts' parameter (comma-separated lateness values)");
+        return false;
+    }
+
+    int notesPerBeat = params.getInt("notesPerBeat", 2);
+    bool parameterized = params.getBool("parameterized", true);
+
+    // Parse shifts string: "0.0,0.15,-0.05,0.4"
+    juce::StringArray shiftTokens;
+    shiftTokens.addTokens(juce::String(shiftsStr), ",", "");
+
+    if (shiftTokens.isEmpty()) {
+        ctx_.setError("groove.new: 'shifts' must contain at least one value");
+        return false;
+    }
+
+    // Get TE engine
+    auto* engine = TrackManager::getInstance().getAudioEngine();
+    auto* teWrapper = dynamic_cast<TracktionEngineWrapper*>(engine);
+    if (!teWrapper || !teWrapper->getEngine()) {
+        ctx_.setError("Audio engine not available");
+        return false;
+    }
+
+    // Build GrooveTemplate
+    tracktion::GrooveTemplate groove;
+    groove.setName(juce::String(name));
+    groove.setNumberOfNotes(shiftTokens.size());
+    groove.setNotesPerBeat(notesPerBeat);
+    groove.setParameterized(parameterized);
+
+    for (int i = 0; i < shiftTokens.size(); ++i) {
+        float lateness = shiftTokens[i].trim().getFloatValue();
+        groove.setLatenessProportion(i, lateness, 1.0f);
+    }
+
+    // Register with TE's GrooveTemplateManager
+    auto& gtm = teWrapper->getEngine()->getGrooveTemplateManager();
+    gtm.useParameterizedGrooves(true);
+
+    // Check if template with this name already exists and update it
+    int existingIndex = -1;
+    for (int i = 0; i < gtm.getNumTemplates(); ++i) {
+        if (gtm.getTemplateName(i) == juce::String(name)) {
+            existingIndex = i;
+            break;
+        }
+    }
+
+    if (existingIndex >= 0) {
+        gtm.updateTemplate(existingIndex, groove);
+        ctx_.addResult("Updated groove template: " + juce::String(name));
+    } else {
+        // Add as new template (use index -1 to append)
+        gtm.updateTemplate(-1, groove);
+        ctx_.addResult("Created groove template: " + juce::String(name) + " (" +
+                       juce::String(shiftTokens.size()) + " steps, " + juce::String(notesPerBeat) +
+                       " per beat)");
+    }
+
+    // Refresh clip inspector so new template appears in dropdown immediately
+    auto clipId = getSelectedClipId();
+    if (clipId != INVALID_CLIP_ID) {
+        auto* clip = ClipManager::getInstance().getClip(clipId);
+        if (clip && clip->type == ClipType::MIDI)
+            ClipManager::getInstance().setGrooveTemplate(clipId, clip->grooveTemplate);
+    }
+
+    return true;
+}
+
+// groove.extract(clip=0, resolution=16, name="Extracted Groove")
+bool Interpreter::executeGrooveExtract(const Params& params) {
+    auto name = params.get("name", "Extracted Groove");
+    int resolution = params.getInt("resolution", 16);  // 8 or 16
+
+    // Get clip — use param or current selection
+    ClipId clipId;
+    if (params.has("clip")) {
+        int clipIndex = params.getInt("clip", 0);
+        // Find clip by index on current track
+        if (ctx_.currentTrackId < 0) {
+            ctx_.setError(
+                "groove.extract: no track in context. Use track(...).groove.extract(...)");
+            return false;
+        }
+        auto& cm = ClipManager::getInstance();
+        auto trackClips = cm.getClipsOnTrack(ctx_.currentTrackId);
+        if (clipIndex < 0 || clipIndex >= static_cast<int>(trackClips.size())) {
+            ctx_.setError("groove.extract: clip index " + juce::String(clipIndex) +
+                          " out of range");
+            return false;
+        }
+        clipId = trackClips[static_cast<size_t>(clipIndex)];
+    } else {
+        clipId = getSelectedClipId();
+    }
+
+    if (clipId == INVALID_CLIP_ID) {
+        ctx_.setError("groove.extract: no clip selected or specified");
+        return false;
+    }
+
+    const auto* clip = ClipManager::getInstance().getClip(clipId);
+    if (!clip || clip->type != ClipType::Audio) {
+        ctx_.setError("groove.extract: clip must be an audio clip");
+        return false;
+    }
+
+    // Get cached transients
+    auto& thumbnailManager = AudioThumbnailManager::getInstance();
+    const auto* transients = thumbnailManager.getCachedTransients(clip->audioFilePath);
+    if (!transients || transients->isEmpty()) {
+        ctx_.setError("groove.extract: no transients detected for this clip. "
+                      "Enable warp or detect transients first.");
+        return false;
+    }
+
+    // Determine clip parameters
+    double clipBPM = clip->sourceBPM > 0.0 ? clip->sourceBPM : 120.0;
+    double beatDuration = 60.0 / clipBPM;  // seconds per beat
+    double clipStartSec = clip->offset;    // source offset
+
+    // notesPerBeat: 2 for 8th notes, 4 for 16th notes
+    int notesPerBeat = (resolution >= 16) ? 4 : 2;
+    double gridStepSec = beatDuration / notesPerBeat;
+
+    // Compute how many grid steps fit in the clip
+    double clipLengthSec = clip->lengthBeats * beatDuration;
+    int numSteps = static_cast<int>(std::round(clipLengthSec / gridStepSec));
+    if (numSteps < 2) {
+        ctx_.setError("groove.extract: clip too short for groove extraction");
+        return false;
+    }
+
+    // For each transient, find the nearest grid position and compute delta
+    std::vector<float> latenesses(static_cast<size_t>(numSteps), 0.0f);
+    std::vector<bool> hasTransient(static_cast<size_t>(numSteps), false);
+
+    for (int i = 0; i < transients->size(); ++i) {
+        double transientSec = (*transients)[i] - clipStartSec;
+        if (transientSec < 0.0 || transientSec >= clipLengthSec)
+            continue;
+
+        // Find nearest grid position
+        double gridIndex = transientSec / gridStepSec;
+        int nearestGrid = static_cast<int>(std::round(gridIndex));
+        if (nearestGrid < 0 || nearestGrid >= numSteps)
+            continue;
+
+        // Delta = how far the transient is from the grid, as proportion of grid step
+        double delta = (transientSec - nearestGrid * gridStepSec) / gridStepSec;
+        latenesses[static_cast<size_t>(nearestGrid)] = static_cast<float>(delta);
+        hasTransient[static_cast<size_t>(nearestGrid)] = true;
+    }
+
+    // Determine repeating pattern length (try to find the smallest cycle)
+    // Default: use all steps, but try 1 bar (notesPerBeat * beatsPerBar)
+    int beatsPerBar = 4;  // Assume 4/4
+    int stepsPerBar = notesPerBeat * beatsPerBar;
+    int patternLength = (numSteps >= stepsPerBar) ? stepsPerBar : numSteps;
+
+    // Build GrooveTemplate
+    auto* engine = TrackManager::getInstance().getAudioEngine();
+    auto* teWrapper = dynamic_cast<TracktionEngineWrapper*>(engine);
+    if (!teWrapper || !teWrapper->getEngine()) {
+        ctx_.setError("Audio engine not available");
+        return false;
+    }
+
+    tracktion::GrooveTemplate groove;
+    groove.setName(juce::String(name));
+    groove.setNumberOfNotes(patternLength);
+    groove.setNotesPerBeat(notesPerBeat);
+    groove.setParameterized(true);
+
+    for (int i = 0; i < patternLength; ++i) {
+        groove.setLatenessProportion(i, latenesses[static_cast<size_t>(i)], 1.0f);
+    }
+
+    // Register
+    auto& gtm = teWrapper->getEngine()->getGrooveTemplateManager();
+    gtm.useParameterizedGrooves(true);
+    gtm.updateTemplate(-1, groove);
+
+    // Build result summary
+    int transientCount = 0;
+    for (size_t i = 0; i < static_cast<size_t>(patternLength); ++i)
+        if (hasTransient[i])
+            transientCount++;
+
+    ctx_.addResult("Extracted groove '" + juce::String(name) + "' from " +
+                   juce::String(transientCount) + " transients (" + juce::String(patternLength) +
+                   " steps, " + juce::String(notesPerBeat) + " per beat)");
+
+    // Refresh clip inspector so new template appears in dropdown immediately
+    auto selClipId = getSelectedClipId();
+    if (selClipId != INVALID_CLIP_ID) {
+        auto* selClip = ClipManager::getInstance().getClip(selClipId);
+        if (selClip && selClip->type == ClipType::MIDI)
+            ClipManager::getInstance().setGrooveTemplate(selClipId, selClip->grooveTemplate);
+    }
+    return true;
+}
+
+// groove.set(template="Basic 8th Swing", strength=0.8)
+// Applies to current clip context, or clip=0 param
+bool Interpreter::executeGrooveSet(const Params& params) {
+    auto templateName = params.get("template");
+    // strength is optional — only set if provided
+
+    ClipId clipId = getSelectedClipId();
+    if (clipId == INVALID_CLIP_ID) {
+        ctx_.setError("groove.set: no clip in context");
+        return false;
+    }
+
+    const auto* clip = ClipManager::getInstance().getClip(clipId);
+    if (!clip || clip->type != ClipType::MIDI) {
+        ctx_.setError("groove.set: clip must be a MIDI clip");
+        return false;
+    }
+
+    if (params.has("template")) {
+        UndoManager::getInstance().executeCommand(
+            std::make_unique<SetClipGrooveTemplateCommand>(clipId, juce::String(templateName)));
+    }
+
+    if (params.has("strength")) {
+        float strength = static_cast<float>(params.getFloat("strength", 0.5));
+        UndoManager::getInstance().executeCommand(
+            std::make_unique<SetClipGrooveStrengthCommand>(clipId, strength));
+    }
+
+    ctx_.addResult(
+        "Set groove on clip: template=\"" + juce::String(templateName) +
+        "\", strength=" + juce::String(params.getFloat("strength", clip->grooveStrength), 2));
+    return true;
+}
+
+// groove.list() — show all available groove templates
+bool Interpreter::executeGrooveList() {
+    auto* engine = TrackManager::getInstance().getAudioEngine();
+    auto* teWrapper = dynamic_cast<TracktionEngineWrapper*>(engine);
+    if (!teWrapper || !teWrapper->getEngine()) {
+        ctx_.setError("Audio engine not available");
+        return false;
+    }
+
+    auto& gtm = teWrapper->getEngine()->getGrooveTemplateManager();
+    auto names = gtm.getTemplateNames();
+
+    if (names.isEmpty()) {
+        ctx_.addResult("No groove templates available");
+    } else {
+        ctx_.addResult("Available groove templates (" + juce::String(names.size()) + "):");
+        for (const auto& n : names)
+            ctx_.addResult("  " + n);
+    }
+    return true;
+}
+
+}  // namespace magda::dsl

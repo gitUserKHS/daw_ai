@@ -1,0 +1,1968 @@
+#include "TrackChainContent.hpp"
+
+#include <BinaryData.h>
+
+#include <cmath>
+
+#include "../../debug/DebugSettings.hpp"
+#include "../../dialogs/ChainTreeDialog.hpp"
+#include "../../themes/DarkTheme.hpp"
+#include "../../themes/FontManager.hpp"
+#include "../../themes/MixerMetrics.hpp"
+#include "../../themes/SmallButtonLookAndFeel.hpp"
+#include "core/DeviceInfo.hpp"
+#include "core/MacroInfo.hpp"
+#include "core/ModInfo.hpp"
+#include "core/SelectionManager.hpp"
+#include "core/TrackPropertyCommands.hpp"
+#include "core/UndoManager.hpp"
+#include "ui/components/chain/DeviceSlotComponent.hpp"
+#include "ui/components/chain/MacroEditorPanel.hpp"
+#include "ui/components/chain/MacroPanelComponent.hpp"
+#include "ui/components/chain/ModsPanelComponent.hpp"
+#include "ui/components/chain/ModulatorEditorPanel.hpp"
+#include "ui/components/chain/NodeComponent.hpp"
+#include "ui/components/chain/RackComponent.hpp"
+#include "ui/components/common/SvgButton.hpp"
+#include "ui/components/common/TextSlider.hpp"
+
+namespace magda::daw::ui {
+
+//==============================================================================
+// GainMeterComponent - Vertical gain slider with peak meter background
+//==============================================================================
+class GainMeterComponent : public juce::Component,
+                           public juce::Label::Listener,
+                           private juce::Timer {
+  public:
+    GainMeterComponent() {
+        // Editable label for dB value
+        dbLabel_.setFont(FontManager::getInstance().getUIFont(9.0f));
+        dbLabel_.setColour(juce::Label::textColourId, DarkTheme::getTextColour());
+        dbLabel_.setColour(juce::Label::backgroundColourId, juce::Colours::transparentBlack);
+        dbLabel_.setColour(juce::Label::outlineColourId, juce::Colours::transparentBlack);
+        dbLabel_.setColour(juce::Label::outlineWhenEditingColourId,
+                           DarkTheme::getColour(DarkTheme::ACCENT_BLUE));
+        dbLabel_.setColour(juce::Label::backgroundWhenEditingColourId,
+                           DarkTheme::getColour(DarkTheme::BACKGROUND));
+        dbLabel_.setJustificationType(juce::Justification::centred);
+        dbLabel_.setEditable(false, true, false);  // Single-click to edit
+        dbLabel_.addListener(this);
+        addAndMakeVisible(dbLabel_);
+
+        updateLabel();
+
+        // Start timer for mock meter animation
+        startTimerHz(30);
+    }
+
+    ~GainMeterComponent() override {
+        stopTimer();
+    }
+
+    void setGainDb(double db, juce::NotificationType notification = juce::sendNotification) {
+        db = juce::jlimit(-60.0, 6.0, db);
+        if (std::abs(gainDb_ - db) > 0.01) {
+            gainDb_ = db;
+            updateLabel();
+            repaint();
+            if (notification != juce::dontSendNotification && onGainChanged) {
+                onGainChanged(gainDb_);
+            }
+        }
+    }
+
+    double getGainDb() const {
+        return gainDb_;
+    }
+
+    // Mock meter level (0-1) - in real implementation this would come from audio processing
+    void setMeterLevel(float level) {
+        meterLevel_ = juce::jlimit(0.0f, 1.0f, level);
+        repaint();
+    }
+
+    std::function<void(double)> onGainChanged;
+
+    void paint(juce::Graphics& g) override {
+        auto bounds = getLocalBounds();
+        auto meterArea = bounds.removeFromTop(bounds.getHeight() - 14).reduced(2);
+
+        // Background
+        g.setColour(DarkTheme::getColour(DarkTheme::BACKGROUND));
+        g.fillRoundedRectangle(meterArea.toFloat(), 2.0f);
+
+        // Meter fill (from bottom up)
+        float fillHeight = meterLevel_ * meterArea.getHeight();
+        auto fillArea = meterArea.removeFromBottom(static_cast<int>(fillHeight));
+
+        // Gradient from green (low) to yellow to red (high)
+        juce::ColourGradient gradient(
+            juce::Colour(0xff2ecc71), 0.0f, static_cast<float>(meterArea.getBottom()),
+            juce::Colour(0xffe74c3c), 0.0f, static_cast<float>(meterArea.getY()), false);
+        gradient.addColour(0.7, juce::Colour(0xfff39c12));  // Yellow at 70%
+        g.setGradientFill(gradient);
+        g.fillRect(fillArea);
+
+        // Gain position indicator (horizontal line)
+        float gainNormalized = static_cast<float>((gainDb_ + 60.0) / 66.0);  // -60 to +6 dB
+        int gainY =
+            meterArea.getY() + static_cast<int>((1.0f - gainNormalized) * meterArea.getHeight());
+        g.setColour(DarkTheme::getTextColour());
+        g.drawHorizontalLine(gainY, static_cast<float>(meterArea.getX()),
+                             static_cast<float>(meterArea.getRight()));
+
+        // Small triangles on sides to show gain position
+        juce::Path triangle;
+        triangle.addTriangle(static_cast<float>(meterArea.getX()), static_cast<float>(gainY - 3),
+                             static_cast<float>(meterArea.getX()), static_cast<float>(gainY + 3),
+                             static_cast<float>(meterArea.getX() + 4), static_cast<float>(gainY));
+        g.fillPath(triangle);
+
+        triangle.clear();
+        triangle.addTriangle(
+            static_cast<float>(meterArea.getRight()), static_cast<float>(gainY - 3),
+            static_cast<float>(meterArea.getRight()), static_cast<float>(gainY + 3),
+            static_cast<float>(meterArea.getRight() - 4), static_cast<float>(gainY));
+        g.fillPath(triangle);
+
+        // Border
+        g.setColour(DarkTheme::getColour(DarkTheme::BORDER));
+        auto fullMeterArea = getLocalBounds().removeFromTop(getHeight() - 14).reduced(2);
+        g.drawRoundedRectangle(fullMeterArea.toFloat(), 2.0f, 1.0f);
+    }
+
+    void resized() override {
+        auto bounds = getLocalBounds();
+        dbLabel_.setBounds(bounds.removeFromBottom(14));
+    }
+
+    void mouseDown(const juce::MouseEvent& e) override {
+        if (e.mods.isLeftButtonDown()) {
+            dragging_ = true;
+            setGainFromY(e.y);
+        }
+    }
+
+    void mouseDrag(const juce::MouseEvent& e) override {
+        if (dragging_) {
+            setGainFromY(e.y);
+        }
+    }
+
+    void mouseUp(const juce::MouseEvent&) override {
+        dragging_ = false;
+    }
+
+    void mouseDoubleClick(const juce::MouseEvent&) override {
+        // Reset to unity (0 dB)
+        setGainDb(0.0);
+    }
+
+    // Label::Listener
+    void labelTextChanged(juce::Label* label) override {
+        if (label == &dbLabel_) {
+            auto text = dbLabel_.getText().trim();
+            // Remove "dB" suffix if present
+            if (text.endsWithIgnoreCase("db")) {
+                text = text.dropLastCharacters(2).trim();
+            }
+            double newDb = text.getDoubleValue();
+            setGainDb(newDb);
+        }
+    }
+
+  private:
+    double gainDb_ = 0.0;
+    float meterLevel_ = 0.0f;
+    float peakLevel_ = 0.0f;
+    bool dragging_ = false;
+    juce::Label dbLabel_;
+
+    void updateLabel() {
+        if (gainDb_ <= -60.0) {
+            dbLabel_.setText("-inf", juce::dontSendNotification);
+        } else {
+            dbLabel_.setText(juce::String(gainDb_, 1), juce::dontSendNotification);
+        }
+    }
+
+    void setGainFromY(int y) {
+        auto meterArea = getLocalBounds().removeFromTop(getHeight() - 14).reduced(2);
+        float normalized = 1.0f - static_cast<float>(y - meterArea.getY()) / meterArea.getHeight();
+        normalized = juce::jlimit(0.0f, 1.0f, normalized);
+        double db = -60.0 + normalized * 66.0;  // -60 to +6 dB range
+        setGainDb(db);
+    }
+
+    void timerCallback() override {
+        // Mock meter animation - simulate audio activity
+        // In real implementation, this would receive actual audio levels
+        float targetLevel = static_cast<float>((gainDb_ + 60.0) / 66.0) * 0.8f;
+        targetLevel += (juce::Random::getSystemRandom().nextFloat() - 0.5f) * 0.1f;
+        meterLevel_ = meterLevel_ * 0.9f + targetLevel * 0.1f;
+        meterLevel_ = juce::jlimit(0.0f, 1.0f, meterLevel_);
+        repaint();
+    }
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(GainMeterComponent)
+};
+
+//==============================================================================
+// DeviceButtonLookAndFeel - Small buttons with minimal rounding for device slots
+//==============================================================================
+class DeviceButtonLookAndFeel : public juce::LookAndFeel_V4 {
+  public:
+    void drawButtonBackground(juce::Graphics& g, juce::Button& button, const juce::Colour& bgColour,
+                              bool shouldDrawButtonAsHighlighted,
+                              bool shouldDrawButtonAsDown) override {
+        auto bounds = button.getLocalBounds().toFloat().reduced(0.5f);
+        // Minimal corner radius (2% of smaller dimension)
+        float cornerRadius = juce::jmin(bounds.getWidth(), bounds.getHeight()) * 0.02f;
+
+        auto baseColour = bgColour;
+        if (shouldDrawButtonAsDown)
+            baseColour = baseColour.darker(0.2f);
+        else if (shouldDrawButtonAsHighlighted)
+            baseColour = baseColour.brighter(0.1f);
+
+        g.setColour(baseColour);
+        g.fillRoundedRectangle(bounds, cornerRadius);
+
+        g.setColour(DarkTheme::getColour(DarkTheme::BORDER));
+        g.drawRoundedRectangle(bounds, cornerRadius, 1.0f);
+    }
+
+    void drawButtonText(juce::Graphics& g, juce::TextButton& button, bool /*isMouseOver*/,
+                        bool /*isButtonDown*/) override {
+        auto font =
+            FontManager::getInstance().getUIFont(DebugSettings::getInstance().getButtonFontSize());
+        g.setFont(font);
+        g.setColour(button.findColour(button.getToggleState() ? juce::TextButton::textColourOnId
+                                                              : juce::TextButton::textColourOffId));
+        g.drawText(button.getButtonText(), button.getLocalBounds(), juce::Justification::centred);
+    }
+};
+
+//==============================================================================
+// ChainContainer - Container for track chain that paints arrows between elements
+//==============================================================================
+class TrackChainContent::ChainContainer : public juce::Component, public juce::DragAndDropTarget {
+  public:
+    explicit ChainContainer(TrackChainContent& owner) : owner_(owner) {}
+
+    void setNodeComponents(const std::vector<std::unique_ptr<NodeComponent>>* nodes) {
+        nodeComponents_ = nodes;
+    }
+
+    void mouseMove(const juce::MouseEvent&) override {
+        // Check if drop state is stale (drag was cancelled)
+        checkAndResetStaleDropState();
+    }
+
+    void mouseEnter(const juce::MouseEvent&) override {
+        // Check if drop state is stale (drag was cancelled while outside)
+        checkAndResetStaleDropState();
+    }
+
+    void mouseDown(const juce::MouseEvent& e) override {
+        // Alt/Option + click = start zoom drag
+        if (e.mods.isAltDown()) {
+            isZoomDragging_ = true;
+            zoomDragStartX_ = e.x;
+            zoomStartLevel_ = owner_.zoomLevel_;
+            DBG("ChainContainer: Alt+click - starting zoom drag");
+        } else {
+            // Clicking empty area deselects all devices
+            owner_.clearDeviceSelection();
+        }
+    }
+
+    void mouseDrag(const juce::MouseEvent& e) override {
+        if (isZoomDragging_) {
+            // Drag right = zoom in, drag left = zoom out
+            int deltaX = e.x - zoomDragStartX_;
+            float zoomDelta = deltaX * 0.005f;  // Sensitivity factor
+            owner_.setZoomLevel(zoomStartLevel_ + zoomDelta);
+        }
+    }
+
+    void mouseUp(const juce::MouseEvent&) override {
+        if (isZoomDragging_) {
+            isZoomDragging_ = false;
+            DBG("ChainContainer: zoom drag ended");
+        }
+    }
+
+    void mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) override {
+        // Alt/Option + scroll wheel also works for zoom
+        if (e.mods.isAltDown()) {
+            owner_.setZoomLevel(owner_.zoomLevel_ + (wheel.deltaY > 0 ? 0.1f : -0.1f));
+        } else {
+            Component::mouseWheelMove(e, wheel);
+        }
+    }
+
+    void paint(juce::Graphics& g) override {
+        // Draw insertion indicator during drag (reorder or drop)
+        if (owner_.dragInsertIndex_ >= 0 || owner_.dropInsertIndex_ >= 0) {
+            int indicatorIndex =
+                owner_.dragInsertIndex_ >= 0 ? owner_.dragInsertIndex_ : owner_.dropInsertIndex_;
+            int indicatorX = owner_.calculateIndicatorX(indicatorIndex);
+            g.setColour(DarkTheme::getColour(DarkTheme::ACCENT_BLUE));
+            g.fillRect(indicatorX - 2, 0, 4, getHeight());
+        }
+
+        // Draw ghost image during drag
+        if (owner_.dragGhostImage_.isValid()) {
+            g.setOpacity(0.6f);
+            int ghostX = owner_.dragMousePos_.x - owner_.dragGhostImage_.getWidth() / 2;
+            int ghostY = owner_.dragMousePos_.y - owner_.dragGhostImage_.getHeight() / 2;
+            g.drawImageAt(owner_.dragGhostImage_, ghostX, ghostY);
+            g.setOpacity(1.0f);
+        }
+    }
+
+    // DragAndDropTarget implementation
+    bool isInterestedInDragSource(const SourceDetails& details) override {
+        // Accept plugin drops if we have a track selected
+        if (owner_.selectedTrackId_ == magda::INVALID_TRACK_ID) {
+            return false;
+        }
+        if (auto* obj = details.description.getDynamicObject()) {
+            return obj->getProperty("type").toString() == "plugin";
+        }
+        return false;
+    }
+
+    void itemDragEnter(const SourceDetails& details) override {
+        owner_.dropInsertIndex_ = owner_.calculateInsertIndex(details.localPosition.x);
+        owner_.startTimerHz(10);  // Start timer to detect stale drop state
+        owner_.resized();         // Trigger relayout to add left padding
+        repaint();
+    }
+
+    void itemDragMove(const SourceDetails& details) override {
+        owner_.dropInsertIndex_ = owner_.calculateInsertIndex(details.localPosition.x);
+        repaint();
+    }
+
+    void itemDragExit(const SourceDetails&) override {
+        owner_.dropInsertIndex_ = -1;
+        owner_.stopTimer();
+        owner_.resized();  // Trigger relayout to remove left padding
+        repaint();
+    }
+
+    void itemDropped(const SourceDetails& details) override {
+        if (auto* obj = details.description.getDynamicObject()) {
+            // Create DeviceInfo from dropped plugin
+            magda::DeviceInfo device;
+            device.name = obj->getProperty("name").toString().toStdString();
+            device.manufacturer = obj->getProperty("manufacturer").toString().toStdString();
+            auto uniqueId = obj->getProperty("uniqueId").toString();
+            device.pluginId = uniqueId.isNotEmpty() ? uniqueId
+                                                    : obj->getProperty("name").toString() + "_" +
+                                                          obj->getProperty("format").toString();
+            device.isInstrument = static_cast<bool>(obj->getProperty("isInstrument"));
+            if (obj->getProperty("subcategory").toString() == "MIDI")
+                device.deviceType = magda::DeviceType::MIDI;
+            else if (device.isInstrument)
+                device.deviceType = magda::DeviceType::Instrument;
+            // External plugin identification - critical for loading
+            device.uniqueId = obj->getProperty("uniqueId").toString();
+            device.fileOrIdentifier = obj->getProperty("fileOrIdentifier").toString();
+
+            juce::String format = obj->getProperty("format").toString();
+            if (format == "VST3") {
+                device.format = magda::PluginFormat::VST3;
+            } else if (format == "AU") {
+                device.format = magda::PluginFormat::AU;
+            } else if (format == "VST") {
+                device.format = magda::PluginFormat::VST;
+            } else if (format == "Internal") {
+                device.format = magda::PluginFormat::Internal;
+            }
+
+            // Insert at the drop position
+            int insertIndex = owner_.dropInsertIndex_ >= 0
+                                  ? owner_.dropInsertIndex_
+                                  : static_cast<int>(nodeComponents_->size());
+            magda::TrackManager::getInstance().addDeviceToTrack(owner_.selectedTrackId_, device,
+                                                                insertIndex);
+
+            DBG("Dropped plugin: " + juce::String(device.name) + " at index " +
+                juce::String(insertIndex));
+        }
+        owner_.dropInsertIndex_ = -1;
+        owner_.stopTimer();
+        owner_.resized();  // Trigger relayout to remove left padding
+        repaint();
+    }
+
+  private:
+    void checkAndResetStaleDropState() {
+        if (owner_.dropInsertIndex_ >= 0) {
+            if (auto* container = juce::DragAndDropContainer::findParentDragContainerFor(this)) {
+                if (!container->isDragAndDropActive()) {
+                    owner_.dropInsertIndex_ = -1;
+                    owner_.resized();
+                    repaint();
+                }
+            }
+        }
+    }
+
+    TrackChainContent& owner_;
+    const std::vector<std::unique_ptr<NodeComponent>>* nodeComponents_ = nullptr;
+
+    // Zoom drag state
+    bool isZoomDragging_ = false;
+    int zoomDragStartX_ = 0;
+    float zoomStartLevel_ = 1.0f;
+};
+
+//==============================================================================
+// ZoomableViewport - Viewport that supports Alt+scroll for zooming
+//==============================================================================
+class TrackChainContent::ZoomableViewport : public juce::Viewport {
+  public:
+    explicit ZoomableViewport(TrackChainContent& owner) : owner_(owner) {
+        DBG("ZoomableViewport created for TrackChainContent");
+    }
+
+    void mouseWheelMove(const juce::MouseEvent& event,
+                        const juce::MouseWheelDetails& wheel) override {
+        // Alt/Option + scroll wheel = zoom
+        if (event.mods.isAltDown()) {
+            float delta =
+                wheel.deltaY > 0 ? TrackChainContent::ZOOM_STEP : -TrackChainContent::ZOOM_STEP;
+            DBG("  -> Zooming by " << delta);
+            owner_.setZoomLevel(owner_.zoomLevel_ + delta);
+        } else {
+            // Normal scroll - let viewport handle horizontal scrolling
+            Viewport::mouseWheelMove(event, wheel);
+        }
+    }
+
+  private:
+    TrackChainContent& owner_;
+};
+
+// dB conversion helpers
+namespace {
+constexpr float MIN_DB = -60.0f;
+
+float gainToDb(float gain) {
+    if (gain <= 0.0f)
+        return MIN_DB;
+    return 20.0f * std::log10(gain);
+}
+
+float dbToGain(float db) {
+    if (db <= MIN_DB)
+        return 0.0f;
+    return std::pow(10.0f, db / 20.0f);
+}
+}  // namespace
+
+TrackChainContent::TrackChainContent()
+    : chainViewport_(std::make_unique<ZoomableViewport>(*this)),
+      chainContainer_(std::make_unique<ChainContainer>(*this)) {
+    setName("Track Chain");
+
+    // Listen for debug settings changes
+    DebugSettings::getInstance().addListener([this]() {
+        // Force all node components to update their fonts
+        for (auto& node : nodeComponents_) {
+            node->resized();
+            node->repaint();
+        }
+        resized();
+        repaint();
+    });
+
+    // Viewport for horizontal scrolling of chain content
+    DBG("TrackChainContent::ctor - Setting up ZoomableViewport for chain content");
+    chainViewport_->setViewedComponent(chainContainer_.get(), false);
+    chainViewport_->setScrollBarsShown(true, true);  // Vertical and horizontal
+    addAndMakeVisible(*chainViewport_);
+
+    // No selection label
+    noSelectionLabel_.setText("Select a track to view its signal chain",
+                              juce::dontSendNotification);
+    noSelectionLabel_.setFont(FontManager::getInstance().getUIFont(12.0f));
+    noSelectionLabel_.setColour(juce::Label::textColourId, DarkTheme::getSecondaryTextColour());
+    noSelectionLabel_.setJustificationType(juce::Justification::centred);
+    addAndMakeVisible(noSelectionLabel_);
+
+    // === HEADER BAR CONTROLS - LEFT SIDE (action buttons) ===
+
+    // Global mods toggle button (sine wave icon - same as rack/device mod buttons)
+    globalModsButton_ = std::make_unique<magda::SvgButton>("Mod", BinaryData::bare_sine_svg,
+                                                           BinaryData::bare_sine_svgSize);
+    globalModsButton_->setClickingTogglesState(true);
+    globalModsButton_->setNormalColor(DarkTheme::getSecondaryTextColour());
+    globalModsButton_->setActiveColor(juce::Colours::white);
+    globalModsButton_->setActiveBackgroundColor(DarkTheme::getColour(DarkTheme::ACCENT_ORANGE));
+    globalModsButton_->setBorderColor(DarkTheme::getColour(DarkTheme::BORDER));
+    globalModsButton_->onClick = [this]() {
+        globalModsButton_->setActive(globalModsButton_->getToggleState());
+        globalModsVisible_ = globalModsButton_->getToggleState();
+        if (!globalModsVisible_) {
+            hideGlobalModEditor();
+        }
+        if (globalModsPanel_)
+            globalModsPanel_->setVisible(globalModsVisible_);
+        if (auto* track = magda::TrackManager::getInstance().getTrack(selectedTrackId_))
+            track->globalModsPanelOpen = globalModsVisible_;
+        resized();
+        repaint();
+    };
+    addChildComponent(*globalModsButton_);
+
+    // Macro button (global macros toggle)
+    macroButton_ =
+        std::make_unique<magda::SvgButton>("Macro", BinaryData::knob_svg, BinaryData::knob_svgSize);
+    macroButton_->setClickingTogglesState(true);
+    macroButton_->setNormalColor(DarkTheme::getSecondaryTextColour());
+    macroButton_->setActiveColor(juce::Colours::white);
+    macroButton_->setActiveBackgroundColor(DarkTheme::getColour(DarkTheme::ACCENT_PURPLE));
+    macroButton_->setBorderColor(DarkTheme::getColour(DarkTheme::BORDER));
+    macroButton_->onClick = [this]() {
+        macroButton_->setActive(macroButton_->getToggleState());
+        globalMacrosVisible_ = macroButton_->getToggleState();
+        if (!globalMacrosVisible_) {
+            hideGlobalMacroEditor();
+        }
+        if (globalMacrosPanel_)
+            globalMacrosPanel_->setVisible(globalMacrosVisible_);
+        if (auto* track = magda::TrackManager::getInstance().getTrack(selectedTrackId_))
+            track->globalMacrosPanelOpen = globalMacrosVisible_;
+        resized();
+        repaint();
+    };
+    addChildComponent(*macroButton_);
+
+    // Add rack button (rack icon with blue fill, grey border)
+    addRackButton_ =
+        std::make_unique<magda::SvgButton>("Rack", BinaryData::rack_svg, BinaryData::rack_svgSize);
+    addRackButton_->setOriginalColor(juce::Colour(0xFFB3B3B3));  // Match SVG fill color
+    addRackButton_->setNormalColor(DarkTheme::getColour(DarkTheme::ACCENT_BLUE));
+    addRackButton_->setHoverColor(DarkTheme::getColour(DarkTheme::ACCENT_BLUE).brighter(0.2f));
+    addRackButton_->setBorderColor(DarkTheme::getColour(DarkTheme::BORDER));
+    addRackButton_->onClick = [this]() {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID) {
+            magda::TrackManager::getInstance().addRackToTrack(selectedTrackId_);
+        }
+    };
+    addChildComponent(*addRackButton_);
+
+    // Tree view button (show chain tree dialog)
+    treeViewButton_ =
+        std::make_unique<magda::SvgButton>("Tree", BinaryData::tree_svg, BinaryData::tree_svgSize);
+    treeViewButton_->setNormalColor(DarkTheme::getSecondaryTextColour());
+    treeViewButton_->setHoverColor(DarkTheme::getTextColour());
+    treeViewButton_->setBorderColor(DarkTheme::getColour(DarkTheme::BORDER));
+    treeViewButton_->onClick = [this]() {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID) {
+            magda::ChainTreeDialog::show(selectedTrackId_);
+        }
+    };
+    addChildComponent(*treeViewButton_);
+
+    // === HEADER BAR CONTROLS - RIGHT SIDE (track info) ===
+
+    // Track name label - clicks pass through for track selection
+    trackNameLabel_.setFont(FontManager::getInstance().getUIFontBold(11.0f));
+    trackNameLabel_.setColour(juce::Label::textColourId, DarkTheme::getTextColour());
+    trackNameLabel_.setJustificationType(juce::Justification::centredRight);
+    trackNameLabel_.setInterceptsMouseClicks(false, false);
+    addChildComponent(trackNameLabel_);
+
+    // Mute button
+    muteButton_.setButtonText("M");
+    muteButton_.setColour(juce::TextButton::buttonColourId,
+                          DarkTheme::getColour(DarkTheme::SURFACE));
+    muteButton_.setColour(juce::TextButton::buttonOnColourId,
+                          DarkTheme::getColour(DarkTheme::STATUS_WARNING));
+    muteButton_.setColour(juce::TextButton::textColourOffId, DarkTheme::getSecondaryTextColour());
+    muteButton_.setColour(juce::TextButton::textColourOnId,
+                          DarkTheme::getColour(DarkTheme::BACKGROUND));
+    muteButton_.setClickingTogglesState(true);
+    muteButton_.onClick = [this]() {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID) {
+            magda::UndoManager::getInstance().executeCommand(
+                std::make_unique<magda::SetTrackMuteCommand>(selectedTrackId_,
+                                                             muteButton_.getToggleState()));
+        }
+    };
+    muteButton_.setLookAndFeel(&SmallButtonLookAndFeel::getInstance());
+    addChildComponent(muteButton_);
+
+    // Solo button
+    soloButton_.setButtonText("S");
+    soloButton_.setColour(juce::TextButton::buttonColourId,
+                          DarkTheme::getColour(DarkTheme::SURFACE));
+    soloButton_.setColour(juce::TextButton::buttonOnColourId,
+                          DarkTheme::getColour(DarkTheme::ACCENT_ORANGE));
+    soloButton_.setColour(juce::TextButton::textColourOffId, DarkTheme::getSecondaryTextColour());
+    soloButton_.setColour(juce::TextButton::textColourOnId,
+                          DarkTheme::getColour(DarkTheme::BACKGROUND));
+    soloButton_.setClickingTogglesState(true);
+    soloButton_.onClick = [this]() {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID) {
+            magda::UndoManager::getInstance().executeCommand(
+                std::make_unique<magda::SetTrackSoloCommand>(selectedTrackId_,
+                                                             soloButton_.getToggleState()));
+        }
+    };
+    soloButton_.setLookAndFeel(&SmallButtonLookAndFeel::getInstance());
+    addChildComponent(soloButton_);
+
+    // Volume text slider (dB format)
+    volumeSlider_.setRange(-60.0, 6.0, 0.1);
+    volumeSlider_.setValue(0.0, juce::dontSendNotification);  // Unity gain (0 dB)
+    volumeSlider_.onValueChanged = [this](double db) {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID) {
+            float gain = dbToGain(static_cast<float>(db));
+            magda::UndoManager::getInstance().executeCommand(
+                std::make_unique<magda::SetTrackVolumeCommand>(selectedTrackId_, gain));
+        }
+    };
+    addChildComponent(volumeSlider_);
+
+    // Pan text slider
+    panSlider_.setRange(-1.0, 1.0, 0.01);
+    panSlider_.setValue(0.0, juce::dontSendNotification);  // Center
+    panSlider_.onValueChanged = [this](double pan) {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID) {
+            magda::UndoManager::getInstance().executeCommand(
+                std::make_unique<magda::SetTrackPanCommand>(selectedTrackId_,
+                                                            static_cast<float>(pan)));
+        }
+    };
+    addChildComponent(panSlider_);
+
+    // Chain bypass button (power icon - same as device bypass buttons)
+    chainBypassButton_ = std::make_unique<magda::SvgButton>("Power", BinaryData::power_on_svg,
+                                                            BinaryData::power_on_svgSize);
+    chainBypassButton_->setClickingTogglesState(true);
+    chainBypassButton_->setToggleState(true,
+                                       juce::dontSendNotification);  // Start active (not bypassed)
+    chainBypassButton_->setNormalColor(DarkTheme::getColour(DarkTheme::STATUS_ERROR));
+    chainBypassButton_->setActiveColor(juce::Colours::white);
+    chainBypassButton_->setActiveBackgroundColor(
+        DarkTheme::getColour(DarkTheme::ACCENT_GREEN).darker(0.3f));
+    chainBypassButton_->setActive(true);  // Start active
+    chainBypassButton_->onClick = [this]() {
+        bool active = chainBypassButton_->getToggleState();
+        chainBypassButton_->setActive(active);
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID) {
+            magda::TrackManager::getInstance().setChainBypassed(selectedTrackId_, !active);
+        }
+        // Update all node components to reflect bypass state
+        for (auto& node : nodeComponents_) {
+            node->setBypassed(!active);
+        }
+    };
+    addChildComponent(*chainBypassButton_);
+
+    // Link mode indicator label (centered, big text)
+    linkModeLabel_.setText("LINK MODE", juce::dontSendNotification);
+    linkModeLabel_.setFont(FontManager::getInstance().getUIFontBold(14.0f));
+    linkModeLabel_.setColour(juce::Label::textColourId,
+                             DarkTheme::getColour(DarkTheme::ACCENT_ORANGE));
+    linkModeLabel_.setJustificationType(juce::Justification::centred);
+    linkModeLabel_.setVisible(false);
+    addChildComponent(linkModeLabel_);
+
+    // Initialize global mods/macros panels
+    initGlobalModsPanel();
+    initGlobalMacrosPanel();
+
+    // Register as listeners
+    magda::TrackManager::getInstance().addListener(this);
+    magda::SelectionManager::getInstance().addListener(this);
+    magda::LinkModeManager::getInstance().addListener(this);
+
+    // Check if there's already a selected track
+    selectedTrackId_ = magda::TrackManager::getInstance().getSelectedTrack();
+    updateFromSelectedTrack();
+}
+
+TrackChainContent::~TrackChainContent() {
+    stopTimer();
+    magda::TrackManager::getInstance().removeListener(this);
+    magda::SelectionManager::getInstance().removeListener(this);
+    magda::LinkModeManager::getInstance().removeListener(this);
+}
+
+// ==============================================================================
+// Global Mods/Macros Panel Init
+// ==============================================================================
+
+void TrackChainContent::initGlobalModsPanel() {
+    globalModsPanel_ = std::make_unique<ModsPanelComponent>();
+    globalModsPanel_->onModAmountChanged = [this](int modIndex, float amount) {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID)
+            magda::TrackManager::getInstance().setTrackModAmount(selectedTrackId_, modIndex,
+                                                                 amount);
+    };
+    globalModsPanel_->onModTargetChanged = [this](int modIndex, magda::ModTarget target) {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID)
+            magda::TrackManager::getInstance().setTrackModTarget(selectedTrackId_, modIndex,
+                                                                 target);
+    };
+    globalModsPanel_->onModNameChanged = [this](int modIndex, juce::String name) {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID)
+            magda::TrackManager::getInstance().setTrackModName(selectedTrackId_, modIndex, name);
+    };
+    globalModsPanel_->onModClicked = [this](int modIndex) {
+        if (globalModEditorVisible_ && selectedGlobalModIndex_ == modIndex) {
+            hideGlobalModEditor();
+        } else {
+            showGlobalModEditor(modIndex);
+        }
+    };
+    globalModsPanel_->onAddModRequested = [this](int slotIndex, magda::ModType type,
+                                                 magda::LFOWaveform waveform) {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID) {
+            magda::TrackManager::getInstance().addTrackMod(selectedTrackId_, slotIndex, type,
+                                                           waveform);
+            magda::TrackManager::getInstance().notifyTrackDevicesChanged(selectedTrackId_);
+        }
+    };
+    globalModsPanel_->onModRemoveRequested = [this](int modIndex) {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID) {
+            if (selectedGlobalModIndex_ == modIndex)
+                hideGlobalModEditor();
+            magda::TrackManager::getInstance().removeTrackMod(selectedTrackId_, modIndex);
+        }
+    };
+    globalModsPanel_->onModEnableToggled = [this](int modIndex, bool enabled) {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID)
+            magda::TrackManager::getInstance().setTrackModEnabled(selectedTrackId_, modIndex,
+                                                                  enabled);
+    };
+    globalModsPanel_->onAddPageRequested = [this](int) {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID)
+            magda::TrackManager::getInstance().addTrackModPage(selectedTrackId_);
+    };
+    globalModsPanel_->onRemovePageRequested = [this](int) {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID)
+            magda::TrackManager::getInstance().removeTrackModPage(selectedTrackId_);
+    };
+    globalModsPanel_->onPanelClicked = [this]() {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID) {
+            auto trackPath = magda::ChainNodePath::trackLevel(selectedTrackId_);
+            magda::SelectionManager::getInstance().selectModsPanel(trackPath);
+        }
+    };
+    addChildComponent(*globalModsPanel_);
+
+    // Modulator editor panel
+    globalModEditorPanel_ = std::make_unique<ModulatorEditorPanel>();
+    globalModEditorPanel_->onRateChanged = [this](float rate) {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID && selectedGlobalModIndex_ >= 0)
+            magda::TrackManager::getInstance().setTrackModRate(selectedTrackId_,
+                                                               selectedGlobalModIndex_, rate);
+    };
+    globalModEditorPanel_->onWaveformChanged = [this](magda::LFOWaveform waveform) {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID && selectedGlobalModIndex_ >= 0)
+            magda::TrackManager::getInstance().setTrackModWaveform(
+                selectedTrackId_, selectedGlobalModIndex_, waveform);
+    };
+    globalModEditorPanel_->onTempoSyncChanged = [this](bool tempoSync) {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID && selectedGlobalModIndex_ >= 0)
+            magda::TrackManager::getInstance().setTrackModTempoSync(
+                selectedTrackId_, selectedGlobalModIndex_, tempoSync);
+    };
+    globalModEditorPanel_->onSyncDivisionChanged = [this](magda::SyncDivision division) {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID && selectedGlobalModIndex_ >= 0)
+            magda::TrackManager::getInstance().setTrackModSyncDivision(
+                selectedTrackId_, selectedGlobalModIndex_, division);
+    };
+    globalModEditorPanel_->onTriggerModeChanged = [this](magda::LFOTriggerMode mode) {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID && selectedGlobalModIndex_ >= 0)
+            magda::TrackManager::getInstance().setTrackModTriggerMode(
+                selectedTrackId_, selectedGlobalModIndex_, mode);
+    };
+    globalModEditorPanel_->onAudioAttackChanged = [this](float ms) {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID && selectedGlobalModIndex_ >= 0)
+            magda::TrackManager::getInstance().setTrackModAudioAttack(selectedTrackId_,
+                                                                      selectedGlobalModIndex_, ms);
+    };
+    globalModEditorPanel_->onAudioReleaseChanged = [this](float ms) {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID && selectedGlobalModIndex_ >= 0)
+            magda::TrackManager::getInstance().setTrackModAudioRelease(selectedTrackId_,
+                                                                       selectedGlobalModIndex_, ms);
+    };
+    globalModEditorPanel_->onCurveChanged = [this]() {
+        if (globalModsPanel_)
+            globalModsPanel_->repaintWaveforms();
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID && selectedGlobalModIndex_ >= 0)
+            magda::TrackManager::getInstance().notifyTrackModCurveChanged(selectedTrackId_);
+    };
+    globalModEditorPanel_->onModLinkDeleted = [this](int modIndex, magda::ModTarget target) {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID)
+            magda::TrackManager::getInstance().removeTrackModLink(selectedTrackId_, modIndex,
+                                                                  target);
+    };
+    globalModEditorPanel_->onModLinkBipolarChanged = [this](int modIndex, magda::ModTarget target,
+                                                            bool bipolar) {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID)
+            magda::TrackManager::getInstance().setTrackModLinkBipolar(selectedTrackId_, modIndex,
+                                                                      target, bipolar);
+    };
+    globalModEditorPanel_->onModLinkAmountChanged = [this](int modIndex, magda::ModTarget target,
+                                                           float amount) {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID)
+            magda::TrackManager::getInstance().setTrackModLinkAmount(selectedTrackId_, modIndex,
+                                                                     target, amount);
+    };
+    globalModEditorPanel_->setParamNameResolver(
+        [this](magda::DeviceId deviceId, int paramIndex) -> juce::String {
+            if (selectedTrackId_ == magda::INVALID_TRACK_ID)
+                return "P" + juce::String(paramIndex);
+            const auto* track = magda::TrackManager::getInstance().getTrack(selectedTrackId_);
+            if (!track)
+                return "P" + juce::String(paramIndex);
+            std::function<juce::String(const std::vector<magda::ChainElement>&)> findParam;
+            findParam = [&](const std::vector<magda::ChainElement>& elements) -> juce::String {
+                for (const auto& element : elements) {
+                    if (magda::isDevice(element)) {
+                        const auto& device = magda::getDevice(element);
+                        if (device.id == deviceId && paramIndex >= 0 &&
+                            paramIndex < static_cast<int>(device.parameters.size())) {
+                            return device.parameters[static_cast<size_t>(paramIndex)].name;
+                        }
+                    } else {
+                        const auto& rack = magda::getRack(element);
+                        for (const auto& chain : rack.chains) {
+                            auto result = findParam(chain.elements);
+                            if (result.isNotEmpty())
+                                return result;
+                        }
+                    }
+                }
+                return {};
+            };
+            auto name = findParam(track->chainElements);
+            return name.isNotEmpty() ? name : ("P" + juce::String(paramIndex));
+        });
+    addChildComponent(*globalModEditorPanel_);
+}
+
+void TrackChainContent::initGlobalMacrosPanel() {
+    globalMacrosPanel_ = std::make_unique<MacroPanelComponent>();
+    globalMacrosPanel_->onMacroValueChanged = [this](int macroIndex, float value) {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID)
+            magda::TrackManager::getInstance().setTrackMacroValue(selectedTrackId_, macroIndex,
+                                                                  value);
+    };
+    globalMacrosPanel_->onMacroTargetChanged = [this](int macroIndex, magda::MacroTarget target) {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID)
+            magda::TrackManager::getInstance().setTrackMacroTarget(selectedTrackId_, macroIndex,
+                                                                   target);
+    };
+    globalMacrosPanel_->onMacroNameChanged = [this](int macroIndex, juce::String name) {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID)
+            magda::TrackManager::getInstance().setTrackMacroName(selectedTrackId_, macroIndex,
+                                                                 name);
+    };
+    globalMacrosPanel_->onMacroLinkRemoved = [this](int macroIndex, magda::MacroTarget target) {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID) {
+            magda::TrackManager::getInstance().removeTrackMacroLink(selectedTrackId_, macroIndex,
+                                                                    target);
+            updateGlobalMacrosPanel();
+        }
+    };
+    globalMacrosPanel_->onMacroAllLinksCleared = [this](int macroIndex) {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID) {
+            magda::TrackManager::getInstance().clearAllTrackMacroLinks(selectedTrackId_,
+                                                                       macroIndex);
+            updateGlobalMacrosPanel();
+        }
+    };
+    globalMacrosPanel_->onMacroClicked = [this](int macroIndex) {
+        if (globalMacroEditorVisible_ && selectedGlobalMacroIndex_ == macroIndex) {
+            hideGlobalMacroEditor();
+        } else {
+            showGlobalMacroEditor(macroIndex);
+        }
+    };
+    globalMacrosPanel_->onAddPageRequested = [this](int) {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID)
+            magda::TrackManager::getInstance().addTrackMacroPage(selectedTrackId_);
+    };
+    globalMacrosPanel_->onRemovePageRequested = [this](int) {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID)
+            magda::TrackManager::getInstance().removeTrackMacroPage(selectedTrackId_);
+    };
+    globalMacrosPanel_->onPanelClicked = [this]() {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID) {
+            auto trackPath = magda::ChainNodePath::trackLevel(selectedTrackId_);
+            magda::SelectionManager::getInstance().selectMacrosPanel(trackPath);
+        }
+    };
+    addChildComponent(*globalMacrosPanel_);
+
+    // Macro editor panel
+    globalMacroEditorPanel_ = std::make_unique<MacroEditorPanel>();
+    globalMacroEditorPanel_->onLinkAmountChanged = [this](magda::MacroTarget target, float amount) {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID && selectedGlobalMacroIndex_ >= 0)
+            magda::TrackManager::getInstance().setTrackMacroLinkAmount(
+                selectedTrackId_, selectedGlobalMacroIndex_, target, amount);
+    };
+    globalMacroEditorPanel_->onLinkRemoved = [this](magda::MacroTarget target) {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID && selectedGlobalMacroIndex_ >= 0) {
+            magda::TrackManager::getInstance().removeTrackMacroLink(
+                selectedTrackId_, selectedGlobalMacroIndex_, target);
+            updateGlobalMacrosPanel();
+        }
+    };
+    globalMacroEditorPanel_->onLinkBipolarToggled = [this](magda::MacroTarget target,
+                                                           bool bipolar) {
+        if (selectedTrackId_ != magda::INVALID_TRACK_ID && selectedGlobalMacroIndex_ >= 0) {
+            magda::TrackManager::getInstance().setTrackMacroLinkBipolar(
+                selectedTrackId_, selectedGlobalMacroIndex_, target, bipolar);
+            updateGlobalMacrosPanel();
+        }
+    };
+    globalMacroEditorPanel_->setParamNameResolver(
+        [this](magda::DeviceId deviceId, int paramIndex) -> juce::String {
+            if (selectedTrackId_ == magda::INVALID_TRACK_ID)
+                return "P" + juce::String(paramIndex);
+            const auto* track = magda::TrackManager::getInstance().getTrack(selectedTrackId_);
+            if (!track)
+                return "P" + juce::String(paramIndex);
+            std::function<juce::String(const std::vector<magda::ChainElement>& elements)> findParam;
+            findParam = [&](const std::vector<magda::ChainElement>& elements) -> juce::String {
+                for (const auto& element : elements) {
+                    if (magda::isDevice(element)) {
+                        const auto& device = magda::getDevice(element);
+                        if (device.id == deviceId && paramIndex >= 0 &&
+                            paramIndex < static_cast<int>(device.parameters.size())) {
+                            return device.parameters[static_cast<size_t>(paramIndex)].name;
+                        }
+                    } else {
+                        const auto& rack = magda::getRack(element);
+                        for (const auto& chain : rack.chains) {
+                            auto result = findParam(chain.elements);
+                            if (result.isNotEmpty())
+                                return result;
+                        }
+                    }
+                }
+                return {};
+            };
+            auto name = findParam(track->chainElements);
+            return name.isNotEmpty() ? name : ("P" + juce::String(paramIndex));
+        });
+    addChildComponent(*globalMacroEditorPanel_);
+}
+
+void TrackChainContent::updateGlobalModsPanel() {
+    if (!globalModsPanel_ || selectedTrackId_ == magda::INVALID_TRACK_ID)
+        return;
+    const auto* track = magda::TrackManager::getInstance().getTrack(selectedTrackId_);
+    if (!track)
+        return;
+
+    auto trackPath = magda::ChainNodePath::trackLevel(selectedTrackId_);
+    globalModsPanel_->setParentPath(trackPath);
+    globalModsPanel_->setMods(track->mods);
+
+    // Update editor if visible
+    if (globalModEditorVisible_ && globalModEditorPanel_ && selectedGlobalModIndex_ >= 0 &&
+        selectedGlobalModIndex_ < static_cast<int>(track->mods.size())) {
+        int idx = selectedGlobalModIndex_;
+        auto trackId = selectedTrackId_;
+        globalModEditorPanel_->setSelectedModIndex(idx);
+        globalModEditorPanel_->setModInfo(
+            track->mods[idx], &track->mods[idx], [trackId, idx]() -> const magda::ModInfo* {
+                const auto* t = magda::TrackManager::getInstance().getTrack(trackId);
+                if (!t || idx >= static_cast<int>(t->mods.size()))
+                    return nullptr;
+                return &t->mods[idx];
+            });
+    }
+}
+
+void TrackChainContent::updateGlobalMacrosPanel() {
+    if (!globalMacrosPanel_ || selectedTrackId_ == magda::INVALID_TRACK_ID)
+        return;
+    const auto* track = magda::TrackManager::getInstance().getTrack(selectedTrackId_);
+    if (!track)
+        return;
+
+    // Collect all devices (flat list across devices and racks) for the link menu
+    std::vector<std::pair<magda::DeviceId, juce::String>> allDevices;
+    std::map<magda::DeviceId, std::vector<juce::String>> allDeviceParams;
+
+    std::function<void(const std::vector<magda::ChainElement>&)> collectDevices;
+    collectDevices = [&](const std::vector<magda::ChainElement>& elements) {
+        for (const auto& element : elements) {
+            if (magda::isDevice(element)) {
+                const auto& device = magda::getDevice(element);
+                allDevices.push_back({device.id, device.name});
+                std::vector<juce::String> names;
+                names.reserve(device.parameters.size());
+                for (const auto& p : device.parameters) {
+                    names.push_back(p.name);
+                }
+                allDeviceParams[device.id] = std::move(names);
+            } else {
+                const auto& rack = magda::getRack(element);
+                for (const auto& chain : rack.chains) {
+                    collectDevices(chain.elements);
+                }
+            }
+        }
+    };
+    collectDevices(track->chainElements);
+
+    auto trackPath = magda::ChainNodePath::trackLevel(selectedTrackId_);
+    globalMacrosPanel_->setParentPath(trackPath);
+    globalMacrosPanel_->setAvailableDevices(allDevices);
+    globalMacrosPanel_->setDeviceParamNames(allDeviceParams);
+    globalMacrosPanel_->setMacros(track->macros);
+
+    // Update editor if visible
+    if (globalMacroEditorVisible_ && globalMacroEditorPanel_ && selectedGlobalMacroIndex_ >= 0 &&
+        selectedGlobalMacroIndex_ < static_cast<int>(track->macros.size())) {
+        globalMacroEditorPanel_->setMacroInfo(track->macros[selectedGlobalMacroIndex_]);
+    }
+}
+
+void TrackChainContent::showGlobalModEditor(int modIndex) {
+    const auto* track = magda::TrackManager::getInstance().getTrack(selectedTrackId_);
+    if (!track || modIndex < 0 || modIndex >= static_cast<int>(track->mods.size()))
+        return;
+
+    selectedGlobalModIndex_ = modIndex;
+    globalModEditorVisible_ = true;
+    if (auto* t = magda::TrackManager::getInstance().getTrack(selectedTrackId_))
+        t->selectedGlobalModIndex = modIndex;
+    auto trackId = selectedTrackId_;
+    globalModEditorPanel_->setSelectedModIndex(modIndex);
+    globalModEditorPanel_->setModInfo(track->mods[modIndex], &track->mods[modIndex],
+                                      [trackId, modIndex]() -> const magda::ModInfo* {
+                                          const auto* t =
+                                              magda::TrackManager::getInstance().getTrack(trackId);
+                                          if (!t || modIndex >= static_cast<int>(t->mods.size()))
+                                              return nullptr;
+                                          return &t->mods[modIndex];
+                                      });
+    globalModEditorPanel_->setVisible(true);
+    resized();
+}
+
+void TrackChainContent::hideGlobalModEditor() {
+    bool wasVisible = globalModEditorVisible_;
+    selectedGlobalModIndex_ = -1;
+    globalModEditorVisible_ = false;
+    if (auto* track = magda::TrackManager::getInstance().getTrack(selectedTrackId_))
+        track->selectedGlobalModIndex = -1;
+    if (globalModEditorPanel_)
+        globalModEditorPanel_->setVisible(false);
+    if (wasVisible)
+        resized();
+}
+
+void TrackChainContent::showGlobalMacroEditor(int macroIndex) {
+    const auto* track = magda::TrackManager::getInstance().getTrack(selectedTrackId_);
+    if (!track || macroIndex < 0 || macroIndex >= static_cast<int>(track->macros.size()))
+        return;
+
+    selectedGlobalMacroIndex_ = macroIndex;
+    globalMacroEditorVisible_ = true;
+    if (auto* t = magda::TrackManager::getInstance().getTrack(selectedTrackId_))
+        t->selectedGlobalMacroIndex = macroIndex;
+    globalMacroEditorPanel_->setMacroInfo(track->macros[macroIndex]);
+    globalMacroEditorPanel_->setVisible(true);
+    resized();
+}
+
+void TrackChainContent::hideGlobalMacroEditor() {
+    bool wasVisible = globalMacroEditorVisible_;
+    selectedGlobalMacroIndex_ = -1;
+    globalMacroEditorVisible_ = false;
+    if (auto* track = magda::TrackManager::getInstance().getTrack(selectedTrackId_))
+        track->selectedGlobalMacroIndex = -1;
+    if (globalMacroEditorPanel_)
+        globalMacroEditorPanel_->setVisible(false);
+    if (wasVisible)
+        resized();
+}
+
+void TrackChainContent::paint(juce::Graphics& g) {
+    g.fillAll(DarkTheme::getPanelBackgroundColour());
+
+    if (selectedTrackId_ != magda::INVALID_TRACK_ID) {
+        auto bounds = getLocalBounds();
+
+        // Draw header background - use accent color only when track itself is selected
+        // (not when a chain node is selected)
+        auto headerArea = bounds.removeFromTop(HEADER_HEIGHT);
+        bool trackIsSelected = magda::SelectionManager::getInstance().getSelectionType() ==
+                               magda::SelectionType::Track;
+        g.setColour(trackIsSelected ? DarkTheme::getColour(DarkTheme::ACCENT_CYAN).withAlpha(0.08f)
+                                    : DarkTheme::getColour(DarkTheme::SURFACE));
+        g.fillRect(headerArea);
+
+        // Header bottom border
+        g.setColour(DarkTheme::getColour(DarkTheme::BORDER));
+        g.drawHorizontalLine(HEADER_HEIGHT - 1, 0.0f, static_cast<float>(getWidth()));
+
+        // Draw panel area borders (panels are child components, they paint themselves)
+        int panelAreaWidth = 0;
+        if (globalMacrosVisible_)
+            panelAreaWidth += MODS_PANEL_WIDTH;
+        if (globalMacroEditorVisible_)
+            panelAreaWidth += ModulatorEditorPanel::PREFERRED_WIDTH;
+        if (globalModsVisible_)
+            panelAreaWidth += MODS_PANEL_WIDTH;
+        if (globalModEditorVisible_)
+            panelAreaWidth += ModulatorEditorPanel::PREFERRED_WIDTH;
+
+        if (panelAreaWidth > 0) {
+            // Vertical separator between panels and chain content
+            g.setColour(DarkTheme::getColour(DarkTheme::BORDER));
+            g.drawVerticalLine(panelAreaWidth, static_cast<float>(bounds.getY()),
+                               static_cast<float>(bounds.getBottom()));
+        }
+
+        // Arrows between chain elements are drawn by ChainContainer::paint
+        // which scrolls correctly with the viewport
+    }
+}
+
+void TrackChainContent::mouseDown(const juce::MouseEvent& e) {
+    // Alt/Option + click = start zoom drag (works on header)
+    if (e.mods.isAltDown()) {
+        isZoomDragging_ = true;
+        zoomDragStartX_ = e.x;
+        zoomStartLevel_ = zoomLevel_;
+    } else if (selectedTrackId_ != magda::INVALID_TRACK_ID && e.y < HEADER_HEIGHT) {
+        // Click on header area selects the track
+        magda::SelectionManager::getInstance().selectTrack(selectedTrackId_);
+    }
+}
+
+void TrackChainContent::mouseDrag(const juce::MouseEvent& e) {
+    if (isZoomDragging_) {
+        // Drag right = zoom in, drag left = zoom out
+        int deltaX = e.x - zoomDragStartX_;
+        float zoomDelta = deltaX * 0.005f;  // Sensitivity factor
+        setZoomLevel(zoomStartLevel_ + zoomDelta);
+    }
+}
+
+void TrackChainContent::mouseUp(const juce::MouseEvent&) {
+    isZoomDragging_ = false;
+}
+
+void TrackChainContent::mouseWheelMove(const juce::MouseEvent& e,
+                                       const juce::MouseWheelDetails& wheel) {
+    // Alt/Option + scroll wheel = zoom
+    if (e.mods.isAltDown()) {
+        float delta = wheel.deltaY > 0 ? ZOOM_STEP : -ZOOM_STEP;
+        setZoomLevel(zoomLevel_ + delta);
+    } else {
+        // Forward to viewport for scrolling
+        chainViewport_->mouseWheelMove(e, wheel);
+    }
+}
+
+void TrackChainContent::resized() {
+    auto bounds = getLocalBounds();
+
+    if (selectedTrackId_ == magda::INVALID_TRACK_ID) {
+        noSelectionLabel_.setBounds(bounds);
+        showHeader(false);
+    } else {
+        noSelectionLabel_.setVisible(false);
+
+        // === HEADER BAR LAYOUT ===
+        // Layout: MOD RACK+ RACK-MB+ ... Name | gain | ON
+        auto headerArea = bounds.removeFromTop(HEADER_HEIGHT).reduced(8, 4);
+
+        // LEFT SIDE - Action buttons
+        macroButton_->setBounds(headerArea.removeFromLeft(20));
+        headerArea.removeFromLeft(2);
+        globalModsButton_->setBounds(headerArea.removeFromLeft(20));
+        headerArea.removeFromLeft(8);
+        addRackButton_->setBounds(headerArea.removeFromLeft(20));
+        headerArea.removeFromLeft(4);
+        treeViewButton_->setBounds(headerArea.removeFromLeft(20));
+        headerArea.removeFromLeft(16);
+
+        // RIGHT SIDE - Track info (from right to left)
+        const auto* selTrack = magda::TrackManager::getInstance().getTrack(selectedTrackId_);
+        bool isMaster = selTrack && selTrack->type == magda::TrackType::Master;
+
+        if (!isMaster) {
+            chainBypassButton_->setBounds(headerArea.removeFromRight(17));
+            headerArea.removeFromRight(4);
+        }
+        if (!isMaster) {
+            panSlider_.setBounds(headerArea.removeFromRight(40));
+            headerArea.removeFromRight(4);
+        }
+        volumeSlider_.setBounds(headerArea.removeFromRight(50));
+        headerArea.removeFromRight(4);
+        if (!isMaster) {
+            soloButton_.setBounds(headerArea.removeFromRight(18));
+            headerArea.removeFromRight(2);
+        }
+        muteButton_.setBounds(headerArea.removeFromRight(18));
+        headerArea.removeFromRight(8);
+        trackNameLabel_.setBounds(headerArea);  // Name takes remaining space
+
+        // Hide solo/pan for master
+        if (isMaster) {
+            soloButton_.setVisible(false);
+            panSlider_.setVisible(false);
+        }
+
+        // Link mode label - centered in header, overlays track name when visible
+        if (linkModeLabel_.isVisible()) {
+            auto linkLabelBounds = getLocalBounds().removeFromTop(HEADER_HEIGHT);
+            linkModeLabel_.setBounds(linkLabelBounds);
+        }
+
+        // === GLOBAL PANELS (left side: macros | macro editor | mods | mod editor) ===
+        if (globalMacrosVisible_ && globalMacrosPanel_) {
+            globalMacrosPanel_->setBounds(bounds.removeFromLeft(MODS_PANEL_WIDTH));
+        }
+        if (globalMacroEditorVisible_ && globalMacroEditorPanel_) {
+            globalMacroEditorPanel_->setBounds(
+                bounds.removeFromLeft(ModulatorEditorPanel::PREFERRED_WIDTH));
+        }
+        if (globalModsVisible_ && globalModsPanel_) {
+            globalModsPanel_->setBounds(bounds.removeFromLeft(MODS_PANEL_WIDTH));
+        }
+        if (globalModEditorVisible_ && globalModEditorPanel_) {
+            globalModEditorPanel_->setBounds(
+                bounds.removeFromLeft(ModulatorEditorPanel::PREFERRED_WIDTH));
+        }
+
+        // === CONTENT AREA LAYOUT ===
+        // Everything flows horizontally: [Device] → [Device] → [Rack] → [Rack] → ...
+        // ChainPanel is displayed within the rack when a chain is selected
+        auto contentArea = bounds.reduced(8);
+
+        // Viewport fills the content area
+        chainViewport_->setBounds(contentArea);
+
+        // Layout chain content inside the container
+        layoutChainContent();
+    }
+}
+
+void TrackChainContent::layoutChainContent() {
+    auto viewportBounds = chainViewport_->getLocalBounds();
+    int viewportHeight = viewportBounds.getHeight();
+    int availableWidth = viewportBounds.getWidth();
+
+    // Enforce minimum content height — viewport scrolls vertically if panel is too short
+    int chainHeight = juce::jmax(MIN_CHAIN_HEIGHT, viewportHeight);
+
+    // Calculate total content width (with zoom applied)
+    int totalWidth = calculateTotalContentWidth();
+
+    // Account for scrollbar if needed
+    if (totalWidth > availableWidth) {
+        chainHeight = juce::jmax(MIN_CHAIN_HEIGHT, chainHeight - 8);  // Space for scrollbar
+    }
+
+    // Set container size
+    chainContainer_->setSize(juce::jmax(totalWidth, availableWidth), chainHeight);
+    chainContainer_->setNodeComponents(&nodeComponents_);
+
+    // Add left padding during drag/drop to show insertion indicator before first node
+    bool isDraggingOrDropping = dragOriginalIndex_ >= 0 || dropInsertIndex_ >= 0;
+    int scaledArrowWidth = getScaledWidth(ARROW_WIDTH);
+    int scaledSlotSpacing = getScaledWidth(SLOT_SPACING);
+    int x = isDraggingOrDropping ? getScaledWidth(DRAG_LEFT_PADDING) : 0;
+
+    // Layout all node components horizontally (with zoom applied)
+    for (auto& node : nodeComponents_) {
+        // Check if it's a RackComponent to set available width
+        if (auto* rack = dynamic_cast<RackComponent*>(node.get())) {
+            int remainingWidth =
+                juce::jmax(0, availableWidth - x - scaledArrowWidth - scaledSlotSpacing);
+            rack->setAvailableWidth(remainingWidth);
+        }
+
+        int nodeWidth = getScaledWidth(node->getPreferredWidth());
+        node->setBounds(x, 0, nodeWidth, chainHeight);
+        x += nodeWidth + scaledArrowWidth + scaledSlotSpacing;
+    }
+}
+
+int TrackChainContent::calculateTotalContentWidth() const {
+    // Add left padding during drag/drop to show insertion indicator before first node
+    bool isDraggingOrDropping = dragOriginalIndex_ >= 0 || dropInsertIndex_ >= 0;
+    int scaledArrowWidth = getScaledWidth(ARROW_WIDTH);
+    int scaledSlotSpacing = getScaledWidth(SLOT_SPACING);
+    int totalWidth = isDraggingOrDropping ? getScaledWidth(DRAG_LEFT_PADDING) : 0;
+
+    // Add width for all node components (with zoom applied)
+    for (const auto& node : nodeComponents_) {
+        totalWidth +=
+            getScaledWidth(node->getPreferredWidth()) + scaledArrowWidth + scaledSlotSpacing;
+    }
+
+    return totalWidth;
+}
+
+void TrackChainContent::onActivated() {
+    selectedTrackId_ = magda::TrackManager::getInstance().getSelectedTrack();
+    updateFromSelectedTrack();
+}
+
+void TrackChainContent::onDeactivated() {
+    // Nothing to do
+}
+
+void TrackChainContent::tracksChanged() {
+    if (selectedTrackId_ != magda::INVALID_TRACK_ID) {
+        const auto* track = magda::TrackManager::getInstance().getTrack(selectedTrackId_);
+        if (!track)
+            selectedTrackId_ = magda::INVALID_TRACK_ID;
+    }
+    updateFromSelectedTrack();
+}
+
+void TrackChainContent::trackPropertyChanged(int trackId) {
+    if (static_cast<magda::TrackId>(trackId) == selectedTrackId_) {
+        // Only update header widgets — don't rebuild device components,
+        // as the device chain hasn't changed and rebuilding destroys
+        // transient UI state (e.g. AI results in step sequencer).
+        const auto* track = magda::TrackManager::getInstance().getTrack(selectedTrackId_);
+        if (track) {
+            trackNameLabel_.setText(track->name, juce::dontSendNotification);
+            muteButton_.setToggleState(track->muted, juce::dontSendNotification);
+            soloButton_.setToggleState(track->soloed, juce::dontSendNotification);
+            volumeSlider_.setValue(gainToDb(track->volume), juce::dontSendNotification);
+            panSlider_.setValue(track->pan, juce::dontSendNotification);
+        }
+    }
+}
+
+void TrackChainContent::trackSelectionChanged(magda::TrackId trackId) {
+    selectedTrackId_ = trackId;
+    updateFromSelectedTrack();
+}
+
+void TrackChainContent::trackDevicesChanged(magda::TrackId trackId) {
+    if (trackId == selectedTrackId_) {
+        rebuildNodeComponents();
+        updateGlobalModsPanel();
+        updateGlobalMacrosPanel();
+    }
+}
+
+void TrackChainContent::selectionTypeChanged(magda::SelectionType /*newType*/) {
+    // Repaint header when selection type changes (Track vs ChainNode)
+    // to update the header background color
+    repaint();
+}
+
+void TrackChainContent::modLinkModeChanged(bool active, const magda::ModSelection& /*selection*/) {
+    linkModeLabel_.setVisible(active);
+    if (active) {
+        linkModeLabel_.setColour(juce::Label::textColourId,
+                                 DarkTheme::getColour(DarkTheme::ACCENT_ORANGE));
+    }
+    resized();
+}
+
+void TrackChainContent::macroLinkModeChanged(bool active,
+                                             const magda::MacroSelection& /*selection*/) {
+    linkModeLabel_.setVisible(active);
+    if (active) {
+        linkModeLabel_.setColour(juce::Label::textColourId,
+                                 DarkTheme::getColour(DarkTheme::ACCENT_PURPLE));
+    }
+    resized();
+}
+
+void TrackChainContent::updateFromSelectedTrack() {
+    if (selectedTrackId_ == magda::INVALID_TRACK_ID) {
+        showHeader(false);
+        noSelectionLabel_.setVisible(true);
+        nodeComponents_.clear();
+    } else {
+        const auto* track = magda::TrackManager::getInstance().getTrack(selectedTrackId_);
+        if (track) {
+            trackNameLabel_.setText(track->name, juce::dontSendNotification);
+
+            // Update mute/solo state
+            muteButton_.setToggleState(track->muted, juce::dontSendNotification);
+            soloButton_.setToggleState(track->soloed, juce::dontSendNotification);
+
+            // Convert linear gain to dB for volume slider
+            float db = gainToDb(track->volume);
+            volumeSlider_.setValue(db, juce::dontSendNotification);
+
+            // Update pan slider
+            panSlider_.setValue(track->pan, juce::dontSendNotification);
+
+            // Check if any device in the chain is not bypassed
+            bool anyActive = false;
+            for (const auto& element :
+                 magda::TrackManager::getInstance().getChainElements(selectedTrackId_)) {
+                if (magda::isDevice(element) && !magda::getDevice(element).bypassed) {
+                    anyActive = true;
+                    break;
+                }
+                if (magda::isRack(element) && !magda::getRack(element).bypassed) {
+                    anyActive = true;
+                    break;
+                }
+            }
+            chainBypassButton_->setToggleState(anyActive, juce::dontSendNotification);
+            chainBypassButton_->setActive(anyActive);
+
+            showHeader(true);
+
+            // Hide solo, pan, and chain bypass for master track
+            if (track->type == magda::TrackType::Master) {
+                soloButton_.setVisible(false);
+                panSlider_.setVisible(false);
+                chainBypassButton_->setVisible(false);
+            }
+
+            noSelectionLabel_.setVisible(false);
+            rebuildNodeComponents();
+
+            // Update global mods/macros panels
+            updateGlobalModsPanel();
+            updateGlobalMacrosPanel();
+
+            // Restore panel visibility from track state
+            globalModsVisible_ = track->globalModsPanelOpen;
+            globalModsButton_->setToggleState(globalModsVisible_, juce::dontSendNotification);
+            globalModsButton_->setActive(globalModsVisible_);
+            if (globalModsPanel_)
+                globalModsPanel_->setVisible(globalModsVisible_);
+
+            globalMacrosVisible_ = track->globalMacrosPanelOpen;
+            macroButton_->setToggleState(globalMacrosVisible_, juce::dontSendNotification);
+            macroButton_->setActive(globalMacrosVisible_);
+            if (globalMacrosPanel_)
+                globalMacrosPanel_->setVisible(globalMacrosVisible_);
+
+            // Restore editor state
+            if (globalModsVisible_ && track->selectedGlobalModIndex >= 0)
+                showGlobalModEditor(track->selectedGlobalModIndex);
+            else
+                hideGlobalModEditor();
+
+            if (globalMacrosVisible_ && track->selectedGlobalMacroIndex >= 0)
+                showGlobalMacroEditor(track->selectedGlobalMacroIndex);
+            else
+                hideGlobalMacroEditor();
+        } else {
+            showHeader(false);
+            noSelectionLabel_.setVisible(true);
+            nodeComponents_.clear();
+        }
+    }
+
+    resized();
+    repaint();
+}
+
+void TrackChainContent::showHeader(bool show) {
+    // Left side - action buttons
+    globalModsButton_->setVisible(show);
+    macroButton_->setVisible(show);
+    addRackButton_->setVisible(show);
+    // Hide panels when header is hidden
+    if (!show) {
+        if (globalModsPanel_)
+            globalModsPanel_->setVisible(false);
+        if (globalMacrosPanel_)
+            globalMacrosPanel_->setVisible(false);
+        hideGlobalModEditor();
+        hideGlobalMacroEditor();
+        globalModsVisible_ = false;
+        globalMacrosVisible_ = false;
+        globalModsButton_->setToggleState(false, juce::dontSendNotification);
+        globalModsButton_->setActive(false);
+        macroButton_->setToggleState(false, juce::dontSendNotification);
+        macroButton_->setActive(false);
+    }
+    treeViewButton_->setVisible(show);
+    // Right side - track info
+    trackNameLabel_.setVisible(show);
+    muteButton_.setVisible(show);
+    soloButton_.setVisible(show);
+    volumeSlider_.setVisible(show);
+    panSlider_.setVisible(show);
+    chainBypassButton_->setVisible(show);
+}
+
+void TrackChainContent::rebuildNodeComponents() {
+    // Save node states (collapsed, expanded chains) BEFORE clearing components
+    saveNodeStates();
+
+    // Clear existing components
+    unfocusAllComponents();
+    nodeComponents_.clear();
+
+    if (selectedTrackId_ == magda::INVALID_TRACK_ID) {
+        return;
+    }
+
+    const auto& elements = magda::TrackManager::getInstance().getChainElements(selectedTrackId_);
+
+    // Create a component for each chain element
+    for (size_t i = 0; i < elements.size(); ++i) {
+        const auto& element = elements[i];
+
+        if (magda::isDevice(element)) {
+            // Create device slot component
+            const auto& device = magda::getDevice(element);
+            auto slot = std::make_unique<DeviceSlotComponent>(device);
+            slot->setNodePath(magda::ChainNodePath::topLevelDevice(selectedTrackId_, device.id));
+
+            // Wire up device-specific callbacks
+            slot->onDeviceLayoutChanged = [this]() {
+                resized();
+                repaint();
+            };
+
+            // Wire up drag-to-reorder callbacks
+            slot->onDragStart = [this](NodeComponent* node, const juce::MouseEvent&) {
+                draggedNode_ = node;
+                dragOriginalIndex_ = findNodeIndex(node);
+                dragInsertIndex_ = dragOriginalIndex_;
+                // Capture ghost image and make original semi-transparent
+                dragGhostImage_ = node->createComponentSnapshot(node->getLocalBounds());
+                node->setAlpha(0.4f);
+                startTimerHz(10);  // Start timer to detect stale drag state
+                // Re-layout to add left padding for drop indicator
+                resized();
+            };
+
+            slot->onDragMove = [this](NodeComponent*, const juce::MouseEvent& e) {
+                auto pos = e.getEventRelativeTo(chainContainer_.get()).getPosition();
+                dragInsertIndex_ = calculateInsertIndex(pos.x);
+                dragMousePos_ = pos;
+                chainContainer_->repaint();
+            };
+
+            slot->onDragEnd = [this](NodeComponent* node, const juce::MouseEvent&) {
+                // Restore alpha and clear ghost
+                node->setAlpha(1.0f);
+                dragGhostImage_ = juce::Image();
+                stopTimer();
+
+                int nodeCount = static_cast<int>(nodeComponents_.size());
+                if (dragOriginalIndex_ >= 0 && dragInsertIndex_ >= 0 &&
+                    dragOriginalIndex_ != dragInsertIndex_) {
+                    // Convert insert position to target index
+                    int targetIndex = dragInsertIndex_;
+                    if (dragInsertIndex_ > dragOriginalIndex_) {
+                        targetIndex = dragInsertIndex_ - 1;
+                    }
+                    targetIndex = juce::jlimit(0, nodeCount - 1, targetIndex);
+                    if (targetIndex != dragOriginalIndex_) {
+                        magda::TrackManager::getInstance().moveNode(
+                            selectedTrackId_, dragOriginalIndex_, targetIndex);
+                    }
+                }
+                draggedNode_ = nullptr;
+                dragOriginalIndex_ = -1;
+                dragInsertIndex_ = -1;
+                // Re-layout and repaint to remove left padding and indicator
+                resized();
+                chainContainer_->repaint();
+            };
+
+            chainContainer_->addAndMakeVisible(*slot);
+            nodeComponents_.push_back(std::move(slot));
+
+        } else if (magda::isRack(element)) {
+            // Create rack component
+            const auto& rack = magda::getRack(element);
+            auto rackComp = std::make_unique<RackComponent>(selectedTrackId_, rack);
+            rackComp->setNodePath(magda::ChainNodePath::rack(selectedTrackId_, rack.id));
+
+            // Wire up callbacks
+            rackComp->onSelected = [this]() { selectedDeviceId_ = magda::INVALID_DEVICE_ID; };
+            rackComp->onLayoutChanged = [this]() {
+                resized();
+                repaint();
+            };
+            rackComp->onChainSelected = [this](magda::TrackId trackId, magda::RackId rId,
+                                               magda::ChainId chainId) {
+                onChainSelected(trackId, rId, chainId);
+            };
+            rackComp->onDeviceSelected = [this](magda::DeviceId deviceId) {
+                if (deviceId != magda::INVALID_DEVICE_ID) {
+                    selectedDeviceId_ = magda::INVALID_DEVICE_ID;
+                    magda::SelectionManager::getInstance().selectDevice(
+                        selectedTrackId_, selectedRackId_, selectedChainId_, deviceId);
+                } else {
+                    magda::SelectionManager::getInstance().clearDeviceSelection();
+                }
+            };
+
+            // Wire up drag-to-reorder callbacks
+            rackComp->onDragStart = [this](NodeComponent* node, const juce::MouseEvent&) {
+                draggedNode_ = node;
+                dragOriginalIndex_ = findNodeIndex(node);
+                dragInsertIndex_ = dragOriginalIndex_;
+                // Capture ghost image and make original semi-transparent
+                dragGhostImage_ = node->createComponentSnapshot(node->getLocalBounds());
+                node->setAlpha(0.4f);
+                startTimerHz(10);  // Start timer to detect stale drag state
+                // Re-layout to add left padding for drop indicator
+                resized();
+            };
+
+            rackComp->onDragMove = [this](NodeComponent*, const juce::MouseEvent& e) {
+                auto pos = e.getEventRelativeTo(chainContainer_.get()).getPosition();
+                dragInsertIndex_ = calculateInsertIndex(pos.x);
+                dragMousePos_ = pos;
+                chainContainer_->repaint();
+            };
+
+            rackComp->onDragEnd = [this](NodeComponent* node, const juce::MouseEvent&) {
+                // Restore alpha and clear ghost
+                node->setAlpha(1.0f);
+                dragGhostImage_ = juce::Image();
+                stopTimer();
+
+                int nodeCount = static_cast<int>(nodeComponents_.size());
+                if (dragOriginalIndex_ >= 0 && dragInsertIndex_ >= 0 &&
+                    dragOriginalIndex_ != dragInsertIndex_) {
+                    int targetIndex = dragInsertIndex_;
+                    if (dragInsertIndex_ > dragOriginalIndex_) {
+                        targetIndex = dragInsertIndex_ - 1;
+                    }
+                    targetIndex = juce::jlimit(0, nodeCount - 1, targetIndex);
+                    if (targetIndex != dragOriginalIndex_) {
+                        magda::TrackManager::getInstance().moveNode(
+                            selectedTrackId_, dragOriginalIndex_, targetIndex);
+                    }
+                }
+                draggedNode_ = nullptr;
+                dragOriginalIndex_ = -1;
+                dragInsertIndex_ = -1;
+                // Re-layout and repaint to remove left padding and indicator
+                resized();
+                chainContainer_->repaint();
+            };
+
+            chainContainer_->addAndMakeVisible(*rackComp);
+            nodeComponents_.push_back(std::move(rackComp));
+        }
+    }
+
+    // Set frozen state on all nodes
+    auto* trackInfo = magda::TrackManager::getInstance().getTrack(selectedTrackId_);
+    bool trackFrozen = trackInfo && trackInfo->frozen;
+    for (auto& node : nodeComponents_) {
+        node->setFrozen(trackFrozen);
+    }
+
+    // Restore node states (collapsed, expanded chains) for ALL nodes
+    restoreNodeStates();
+
+    // Restore selection state from SelectionManager
+    auto& sm = magda::SelectionManager::getInstance();
+    const auto& selectedPath = sm.getSelectedChainNode();
+    if (selectedPath.isValid() && selectedPath.trackId == selectedTrackId_) {
+        for (auto& node : nodeComponents_) {
+            if (node->getNodePath() == selectedPath) {
+                node->setSelected(true);
+                break;
+            }
+        }
+    } else if (sm.getDeviceSelection().isValid()) {
+        // Also restore from Device selection — check validity rather than
+        // SelectionType, since selectTrack() changes type to Track before
+        // rebuildNodeComponents runs.
+        const auto& deviceSel = sm.getDeviceSelection();
+        if (deviceSel.trackId == selectedTrackId_ &&
+            deviceSel.deviceId != magda::INVALID_DEVICE_ID) {
+            selectedDeviceId_ = deviceSel.deviceId;
+            for (auto& node : nodeComponents_) {
+                if (auto* slot = dynamic_cast<DeviceSlotComponent*>(node.get())) {
+                    if (slot->getDeviceId() == deviceSel.deviceId) {
+                        slot->setSelected(true);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    resized();
+    repaint();
+}
+
+void TrackChainContent::onChainSelected(magda::TrackId trackId, magda::RackId rackId,
+                                        magda::ChainId chainId) {
+    // Store selection locally
+    selectedRackId_ = rackId;
+    selectedChainId_ = chainId;
+    (void)trackId;  // Already tracked via selectedTrackId_
+
+    // Notify TrackManager of chain selection (for plugin browser)
+    magda::TrackManager::getInstance().setSelectedChain(selectedTrackId_, rackId, chainId);
+
+    // Clear selection in other racks (hide their chain panels)
+    for (auto& node : nodeComponents_) {
+        if (auto* rack = dynamic_cast<RackComponent*>(node.get())) {
+            if (rack->getRackId() != rackId) {
+                rack->clearChainSelection();
+                rack->hideChainPanel();
+            }
+        }
+    }
+
+    // Relayout since rack widths may have changed
+    resized();
+    repaint();
+}
+
+bool TrackChainContent::hasSelectedTrack() const {
+    return selectedTrackId_ != magda::INVALID_TRACK_ID;
+}
+
+bool TrackChainContent::hasSelectedChain() const {
+    return selectedTrackId_ != magda::INVALID_TRACK_ID &&
+           selectedRackId_ != magda::INVALID_RACK_ID && selectedChainId_ != magda::INVALID_CHAIN_ID;
+}
+
+void TrackChainContent::addDeviceToSelectedTrack(const magda::DeviceInfo& device) {
+    if (!hasSelectedTrack()) {
+        return;
+    }
+    magda::TrackManager::getInstance().addDeviceToTrack(selectedTrackId_, device);
+}
+
+void TrackChainContent::addDeviceToSelectedChain(const magda::DeviceInfo& device) {
+    if (!hasSelectedChain()) {
+        return;
+    }
+    magda::TrackManager::getInstance().addDeviceToChain(selectedTrackId_, selectedRackId_,
+                                                        selectedChainId_, device);
+}
+
+void TrackChainContent::clearDeviceSelection() {
+    DBG("TrackChainContent::clearDeviceSelection");
+    selectedDeviceId_ = magda::INVALID_DEVICE_ID;
+
+    // Clear selection on all node components
+    for (auto& node : nodeComponents_) {
+        node->setSelected(false);
+        // Also clear device selection in rack components (but keep chain panel open)
+        if (auto* rack = dynamic_cast<RackComponent*>(node.get())) {
+            rack->clearDeviceSelection();
+        }
+    }
+    // Notify SelectionManager - this will update inspector
+    magda::SelectionManager::getInstance().clearDeviceSelection();
+}
+
+void TrackChainContent::onDeviceSlotSelected(magda::DeviceId deviceId) {
+    DBG("TrackChainContent::onDeviceSlotSelected deviceId=" + juce::String(deviceId));
+    selectedDeviceId_ = deviceId;
+
+    // Update selection state on all node components
+    for (auto& node : nodeComponents_) {
+        if (auto* slot = dynamic_cast<DeviceSlotComponent*>(node.get())) {
+            bool shouldSelect = slot->getDeviceId() == deviceId;
+            slot->setSelected(shouldSelect);
+        } else if (auto* rack = dynamic_cast<RackComponent*>(node.get())) {
+            // Clear device/chain selection in racks (but keep chain panel open)
+            rack->clearDeviceSelection();
+            rack->clearChainSelection();  // Clear chain row selection border
+            rack->setSelected(false);     // Deselect the rack itself too
+        }
+    }
+    // Notify SelectionManager - this will update inspector
+    magda::SelectionManager::getInstance().selectDevice(selectedTrackId_, deviceId);
+}
+
+int TrackChainContent::findNodeIndex(NodeComponent* node) const {
+    for (size_t i = 0; i < nodeComponents_.size(); ++i) {
+        if (nodeComponents_[i].get() == node) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+int TrackChainContent::calculateInsertIndex(int mouseX) const {
+    // Find insert position based on mouse X and node midpoints
+    for (size_t i = 0; i < nodeComponents_.size(); ++i) {
+        int midX = nodeComponents_[i]->getX() + nodeComponents_[i]->getWidth() / 2;
+        if (mouseX < midX) {
+            return static_cast<int>(i);
+        }
+    }
+    // After last element
+    return static_cast<int>(nodeComponents_.size());
+}
+
+int TrackChainContent::calculateIndicatorX(int index) const {
+    // Before first element - center in the drag padding area
+    if (index == 0) {
+        return DRAG_LEFT_PADDING / 2;
+    }
+
+    // After previous element
+    if (index > 0 && index <= static_cast<int>(nodeComponents_.size())) {
+        return nodeComponents_[index - 1]->getRight() + ARROW_WIDTH / 2;
+    }
+
+    // Fallback
+    return DRAG_LEFT_PADDING / 2;
+}
+
+void TrackChainContent::saveNodeStates() {
+    savedCollapsedStates_.clear();
+    savedExpandedChains_.clear();
+    savedParamPanelStates_.clear();
+    savedCustomUITabStates_.clear();
+    savedDrumPadCollapsedPlugins_.clear();
+
+    for (const auto& node : nodeComponents_) {
+        const auto& path = node->getNodePath();
+        if (path.isValid()) {
+            // Save collapsed state
+            savedCollapsedStates_[path.toString()] = node->isCollapsed();
+
+            // Save param panel (macro panel) visible state
+            savedParamPanelStates_[path.toString()] = node->isParamPanelVisible();
+
+            // Save custom UI tab index (e.g., 4OSC tab selection)
+            if (auto* device = dynamic_cast<DeviceSlotComponent*>(node.get())) {
+                int tabIndex = device->getCustomUITabIndex();
+                if (tabIndex > 0)
+                    savedCustomUITabStates_[path.toString()] = tabIndex;
+
+                // Save DrumGrid pad chain collapsed plugins
+                auto collapsed = device->getDrumPadCollapsedPlugins();
+                if (!collapsed.empty())
+                    savedDrumPadCollapsedPlugins_[path.toString()] = std::move(collapsed);
+            }
+
+            // Save expanded chain for racks
+            if (auto* rack = dynamic_cast<RackComponent*>(node.get())) {
+                if (rack->isChainPanelVisible()) {
+                    savedExpandedChains_[path.toString()] = rack->getSelectedChainId();
+                }
+            }
+        }
+    }
+}
+
+void TrackChainContent::restoreNodeStates() {
+    for (auto& node : nodeComponents_) {
+        const auto& path = node->getNodePath();
+        if (path.isValid()) {
+            // Restore collapsed state
+            auto collapsedIt = savedCollapsedStates_.find(path.toString());
+            if (collapsedIt != savedCollapsedStates_.end()) {
+                node->setCollapsed(collapsedIt->second);
+            }
+
+            // Restore param panel (macro panel) visible state
+            auto paramIt = savedParamPanelStates_.find(path.toString());
+            if (paramIt != savedParamPanelStates_.end() && paramIt->second) {
+                node->setParamPanelVisible(true);
+            }
+
+            // Restore custom UI tab index (e.g., 4OSC tab selection)
+            if (auto* device = dynamic_cast<DeviceSlotComponent*>(node.get())) {
+                auto tabIt = savedCustomUITabStates_.find(path.toString());
+                if (tabIt != savedCustomUITabStates_.end()) {
+                    device->setCustomUITabIndex(tabIt->second);
+                }
+
+                // Restore DrumGrid pad chain collapsed plugins
+                auto collapsedIt = savedDrumPadCollapsedPlugins_.find(path.toString());
+                if (collapsedIt != savedDrumPadCollapsedPlugins_.end()) {
+                    device->setDrumPadCollapsedPlugins(collapsedIt->second);
+                }
+            }
+
+            // Restore expanded chain for racks
+            if (auto* rack = dynamic_cast<RackComponent*>(node.get())) {
+                auto chainIt = savedExpandedChains_.find(path.toString());
+                if (chainIt != savedExpandedChains_.end() &&
+                    chainIt->second != magda::INVALID_CHAIN_ID) {
+                    rack->showChainPanel(chainIt->second);
+                }
+            }
+        }
+    }
+}
+
+void TrackChainContent::timerCallback() {
+    // Check if internal drag state is stale (drag was cancelled)
+    if (dragInsertIndex_ >= 0 || draggedNode_ != nullptr) {
+        // Check if any mouse button is still down - if not, the drag was cancelled
+        if (!juce::Desktop::getInstance().getMainMouseSource().isDragging()) {
+            if (draggedNode_) {
+                draggedNode_->setAlpha(1.0f);
+            }
+            draggedNode_ = nullptr;
+            dragOriginalIndex_ = -1;
+            dragInsertIndex_ = -1;
+            dragGhostImage_ = juce::Image();
+            stopTimer();
+            resized();
+            chainContainer_->repaint();
+            return;
+        }
+    }
+
+    // Check if external drop state is stale (drag was cancelled)
+    if (dropInsertIndex_ >= 0) {
+        if (auto* container =
+                juce::DragAndDropContainer::findParentDragContainerFor(chainContainer_.get())) {
+            if (!container->isDragAndDropActive()) {
+                dropInsertIndex_ = -1;
+                stopTimer();
+                resized();
+                chainContainer_->repaint();
+                return;
+            }
+        }
+    }
+
+    // No stale state, stop the timer
+    if (dragInsertIndex_ < 0 && draggedNode_ == nullptr && dropInsertIndex_ < 0) {
+        stopTimer();
+    }
+}
+
+void TrackChainContent::setZoomLevel(float zoom) {
+    DBG("TrackChainContent::setZoomLevel - requested=" << zoom << " current=" << zoomLevel_);
+    float newZoom = juce::jlimit(MIN_ZOOM, MAX_ZOOM, zoom);
+    if (std::abs(zoomLevel_ - newZoom) > 0.001f) {
+        zoomLevel_ = newZoom;
+        DBG("  -> Zoom changed to " << zoomLevel_);
+        layoutChainContent();
+        repaint();
+    }
+}
+
+int TrackChainContent::getScaledWidth(int width) const {
+    return static_cast<int>(std::round(width * zoomLevel_));
+}
+
+}  // namespace magda::daw::ui

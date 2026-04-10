@@ -1,0 +1,590 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version number (e.g. 0.1.0)'
+        required: true
+        type: string
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-macos:
+    runs-on: macos-14  # Apple Silicon, can build universal binaries
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+
+    - name: Install dependencies
+      run: |
+        brew install ninja create-dmg
+        # Install sccache if not present
+        if ! command -v sccache &>/dev/null; then
+          brew install sccache
+        fi
+
+    - name: Extract version
+      id: version
+      run: |
+        if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          VERSION="${{ github.event.inputs.version }}"
+        else
+          VERSION="${GITHUB_REF_NAME#v}"
+        fi
+        echo "version=$VERSION" >> $GITHUB_OUTPUT
+        echo "Version: $VERSION"
+
+    - name: Configure CMake (Universal Binary)
+      run: |
+        cmake -B build -G Ninja \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+          -DCMAKE_OSX_DEPLOYMENT_TARGET="11.0" \
+          -DMAGDA_BUILD_TESTS=OFF \
+          -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+          -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+
+    - name: Build
+      run: cmake --build build --config Release -j $(sysctl -n hw.ncpu)
+
+    - name: Verify app bundle
+      run: |
+        APP_PATH="build/magda/daw/magda_daw_app_artefacts/Release/MAGDA.app"
+        if [ ! -d "$APP_PATH" ]; then
+          echo "MAGDA.app not found at $APP_PATH"
+          find build -name "MAGDA.app" -type d || true
+          exit 1
+        fi
+        echo "MAGDA.app found at $APP_PATH"
+        ls -la "$APP_PATH/Contents/MacOS/"
+
+    - name: Import signing certificate
+      env:
+        MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+        MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+      run: |
+        # Create a temporary keychain for CI
+        KEYCHAIN_PATH="$RUNNER_TEMP/signing.keychain-db"
+        KEYCHAIN_PASSWORD="$(openssl rand -base64 32)"
+
+        security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+        security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+        security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+        # Import the p12 certificate
+        echo "$MACOS_CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+        security import "$RUNNER_TEMP/certificate.p12" \
+          -k "$KEYCHAIN_PATH" \
+          -P "$MACOS_CERTIFICATE_PASSWORD" \
+          -T /usr/bin/codesign \
+          -T /usr/bin/productsign
+        rm "$RUNNER_TEMP/certificate.p12"
+
+        # Allow codesign to access keys without UI prompt
+        security set-key-partition-list -S apple-tool:,apple:,codesign:,productsign: \
+          -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+        # Add temporary keychain to search list (prepend so it's found first)
+        security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+
+        # Verify the identity is available
+        security find-identity -v -p codesigning "$KEYCHAIN_PATH"
+
+    - name: Code sign app bundle
+      run: |
+        APP_PATH="build/magda/daw/magda_daw_app_artefacts/Release/MAGDA.app"
+        IDENTITY="Developer ID Application: Luca Romagnoli (VH54FX3Z7U)"
+        ENTITLEMENTS="packaging/macos/entitlements.plist"
+
+        # Sign the plugin scanner first (nested executable)
+        if [ -f "$APP_PATH/Contents/MacOS/magda_plugin_scanner" ]; then
+          echo "Signing plugin scanner..."
+          codesign --force --verify --verbose --timestamp \
+            --options runtime \
+            --entitlements "$ENTITLEMENTS" \
+            --sign "$IDENTITY" \
+            "$APP_PATH/Contents/MacOS/magda_plugin_scanner"
+        fi
+
+        # Sign any embedded frameworks/dylibs
+        find "$APP_PATH/Contents/Frameworks" -name "*.dylib" -o -name "*.framework" 2>/dev/null | while read -r lib; do
+          echo "Signing: $lib"
+          codesign --force --verify --verbose --timestamp \
+            --options runtime \
+            --sign "$IDENTITY" \
+            "$lib"
+        done
+
+        # Sign the main app bundle
+        echo "Signing MAGDA.app..."
+        codesign --force --verify --verbose --timestamp \
+          --options runtime \
+          --entitlements "$ENTITLEMENTS" \
+          --sign "$IDENTITY" \
+          "$APP_PATH"
+
+    - name: Verify signature
+      run: |
+        APP_PATH="build/magda/daw/magda_daw_app_artefacts/Release/MAGDA.app"
+        echo "Verifying codesign..."
+        codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+        echo "Verifying Gatekeeper assessment..."
+        spctl --assess --type execute -vvv "$APP_PATH" || echo "spctl check failed (may need notarization)"
+
+    - name: Create DMG
+      env:
+        VERSION: ${{ steps.version.outputs.version }}
+      run: |
+        APP_PATH="build/magda/daw/magda_daw_app_artefacts/Release/MAGDA.app"
+        DMG_NAME="MAGDA-${VERSION}-macOS-Universal.dmg"
+
+        # create-dmg may exit non-zero if AppleScript Finder styling fails
+        # (common on CI). The DMG is still valid in that case.
+        set +e
+        create-dmg \
+          --volname "MAGDA" \
+          --window-pos 200 120 \
+          --window-size 600 400 \
+          --icon-size 100 \
+          --icon "MAGDA.app" 150 190 \
+          --app-drop-link 450 190 \
+          "$DMG_NAME" \
+          "$APP_PATH"
+        CREATE_DMG_EXIT=$?
+        set -e
+
+        if [ ! -f "$DMG_NAME" ]; then
+          echo "create-dmg failed and no DMG was produced (exit code $CREATE_DMG_EXIT)"
+          exit 1
+        fi
+
+        echo "DMG created: $DMG_NAME"
+        ls -lh "$DMG_NAME"
+
+    - name: Sign DMG
+      env:
+        VERSION: ${{ steps.version.outputs.version }}
+      run: |
+        DMG_NAME="MAGDA-${VERSION}-macOS-Universal.dmg"
+        codesign --force --sign "Developer ID Application: Luca Romagnoli (VH54FX3Z7U)" "$DMG_NAME"
+        codesign --verify --verbose "$DMG_NAME"
+
+    - name: Notarize DMG
+      timeout-minutes: 30
+      env:
+        VERSION: ${{ steps.version.outputs.version }}
+        NOTARIZATION_APPLE_ID: ${{ secrets.NOTARIZATION_APPLE_ID }}
+        NOTARIZATION_PASSWORD: ${{ secrets.NOTARIZATION_PASSWORD }}
+      run: |
+        DMG_NAME="MAGDA-${VERSION}-macOS-Universal.dmg"
+
+        echo "Submitting for notarization..."
+        SUBMIT_OUTPUT=$(xcrun notarytool submit "$DMG_NAME" \
+          --apple-id "$NOTARIZATION_APPLE_ID" \
+          --password "$NOTARIZATION_PASSWORD" \
+          --team-id "VH54FX3Z7U" \
+          --wait 2>&1) || true
+        echo "$SUBMIT_OUTPUT"
+
+        # Extract submission ID and check status (disable pipefail for grep)
+        set +o pipefail
+        SUBMISSION_ID=$(echo "$SUBMIT_OUTPUT" | grep "id:" | head -1 | awk '{print $2}') || true
+        STATUS=$(echo "$SUBMIT_OUTPUT" | grep "status:" | tail -1 | awk '{print $2}') || true
+        set -o pipefail
+
+        if [ -z "$SUBMISSION_ID" ] || [ -z "$STATUS" ]; then
+          echo "Failed to parse notarization output:"
+          echo "$SUBMIT_OUTPUT"
+          exit 1
+        fi
+
+        if [ "$STATUS" != "Accepted" ]; then
+          echo "Notarization failed with status: $STATUS"
+          echo "Fetching notarization log..."
+          xcrun notarytool log "$SUBMISSION_ID" \
+            --apple-id "$NOTARIZATION_APPLE_ID" \
+            --password "$NOTARIZATION_PASSWORD" \
+            --team-id "VH54FX3Z7U"
+          exit 1
+        fi
+
+        echo "Stapling notarization ticket..."
+        xcrun stapler staple "$DMG_NAME"
+
+    - name: Generate checksum
+      env:
+        VERSION: ${{ steps.version.outputs.version }}
+      run: |
+        DMG_NAME="MAGDA-${VERSION}-macOS-Universal.dmg"
+        shasum -a 256 "$DMG_NAME" > "${DMG_NAME}.sha256"
+        cat "${DMG_NAME}.sha256"
+
+    - name: Upload artifact
+      uses: actions/upload-artifact@v7
+      with:
+        name: macos-release
+        path: |
+          MAGDA-*-macOS-Universal.dmg
+          MAGDA-*-macOS-Universal.dmg.sha256
+
+    - name: Clean up
+      if: always()
+      run: |
+        # Remove temporary signing keychain
+        KEYCHAIN_PATH="$RUNNER_TEMP/signing.keychain-db"
+        if [ -f "$KEYCHAIN_PATH" ]; then
+          security delete-keychain "$KEYCHAIN_PATH"
+        fi
+        rm -rf build
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+
+    - name: Extract version
+      id: version
+      shell: powershell
+      run: |
+        if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+          $version = "${{ github.event.inputs.version }}"
+        } else {
+          $version = "${{ github.ref_name }}".TrimStart("v")
+        }
+        echo "version=$version" >> $env:GITHUB_OUTPUT
+        Write-Output "Version: $version"
+
+    - name: Setup MSVC
+      uses: ilammy/msvc-dev-cmd@v1
+      with:
+        arch: x64
+
+    - name: Install Ninja and NSIS
+      shell: powershell
+      run: |
+        choco install ninja nsis -y
+        echo "C:\Program Files (x86)\NSIS" >> $env:GITHUB_PATH
+
+    - name: Install sccache
+      shell: powershell
+      run: |
+        $sccacheDir = "$env:USERPROFILE\.sccache\bin"
+        if (-not (Test-Path "$sccacheDir\sccache.exe")) {
+          Write-Output "Installing sccache..."
+          New-Item -ItemType Directory -Force -Path $sccacheDir | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/mozilla/sccache/releases/download/v0.8.1/sccache-v0.8.1-x86_64-pc-windows-msvc.zip" -OutFile "$env:TEMP\sccache.zip"
+          Expand-Archive "$env:TEMP\sccache.zip" -DestinationPath "$env:TEMP\sccache" -Force
+          Copy-Item "$env:TEMP\sccache\sccache-v0.8.1-x86_64-pc-windows-msvc\sccache.exe" "$sccacheDir\"
+        }
+        echo "$sccacheDir" >> $env:GITHUB_PATH
+        & "$sccacheDir\sccache.exe" --version
+
+    - name: Cache sccache
+      uses: actions/cache@v5
+      with:
+        path: ~\AppData\Local\Mozilla\sccache
+        key: sccache-windows-release-${{ hashFiles('CMakeLists.txt', 'magda/daw/CMakeLists.txt') }}
+        restore-keys: |
+          sccache-windows-release-
+
+    - name: Configure CMake
+      shell: powershell
+      run: |
+        cmake -B build -G Ninja `
+          -DCMAKE_BUILD_TYPE=Release `
+          -DCMAKE_SYSTEM_PROCESSOR=x64 `
+          -DMAGDA_BUILD_TESTS=OFF `
+          -DCMAKE_C_COMPILER_LAUNCHER=sccache `
+          -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+
+    - name: Build
+      shell: powershell
+      run: |
+        $nproc = (Get-CimInstance Win32_Processor).NumberOfLogicalProcessors
+        Write-Output "Building with $nproc parallel jobs"
+        cmake --build build --config Release -j $nproc
+
+    - name: Print sccache stats
+      shell: powershell
+      run: sccache --show-stats
+
+    - name: Locate MAGDA.exe
+      id: locate
+      shell: powershell
+      run: |
+        $exe = Get-ChildItem -Path build -Recurse -Filter "MAGDA.exe" | Select-Object -First 1
+        if ($exe) {
+          Write-Output "Found: $($exe.FullName)"
+          echo "exe_path=$($exe.FullName)" >> $env:GITHUB_OUTPUT
+        } else {
+          Write-Error "MAGDA.exe not found"
+          exit 1
+        }
+
+    - name: Create installer
+      shell: powershell
+      env:
+        VERSION: ${{ steps.version.outputs.version }}
+      run: |
+        $stagingDir = "packaging\windows"
+        Copy-Item "${{ steps.locate.outputs.exe_path }}" "$stagingDir\MAGDA.exe"
+
+        # Copy plugin scanner executable alongside MAGDA.exe
+        $exeDir = Split-Path "${{ steps.locate.outputs.exe_path }}"
+        $scanner = Join-Path $exeDir "magda_plugin_scanner.exe"
+        if (Test-Path $scanner) {
+          Copy-Item $scanner "$stagingDir\magda_plugin_scanner.exe"
+          Write-Output "Copied plugin scanner to staging"
+        } else {
+          Write-Warning "magda_plugin_scanner.exe not found at $scanner"
+        }
+
+        & "${env:ProgramFiles(x86)}\NSIS\makensis.exe" /DVERSION=$env:VERSION "$stagingDir\magda-installer.nsi"
+
+        $installerName = "MAGDA-$env:VERSION-Windows-x86_64-Setup.exe"
+        Move-Item "$stagingDir\MAGDA-$env:VERSION-Windows-Setup.exe" $installerName
+
+        Write-Output "Installer created: $installerName"
+        Get-ChildItem $installerName
+
+    - name: Generate checksum
+      shell: powershell
+      env:
+        VERSION: ${{ steps.version.outputs.version }}
+      run: |
+        $installer = "MAGDA-$env:VERSION-Windows-x86_64-Setup.exe"
+        $hash = Get-FileHash -Algorithm SHA256 $installer
+        "$($hash.Hash)  $installer" | Out-File -Encoding utf8 "$installer.sha256"
+        Get-Content "$installer.sha256"
+
+    - name: Upload artifact
+      uses: actions/upload-artifact@v7
+      with:
+        name: windows-x86_64-release
+        path: |
+          MAGDA-*-Windows-x86_64-Setup.exe
+          MAGDA-*-Windows-x86_64-Setup.exe.sha256
+
+    - name: Clean up
+      if: always()
+      shell: powershell
+      run: |
+        Remove-Item -Recurse -Force build -ErrorAction SilentlyContinue
+        Remove-Item -Force "packaging\windows\MAGDA.exe" -ErrorAction SilentlyContinue
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        submodules: recursive
+
+    - name: Extract version
+      id: version
+      run: |
+        if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          VERSION="${{ github.event.inputs.version }}"
+        else
+          VERSION="${GITHUB_REF_NAME#v}"
+        fi
+        echo "version=$VERSION" >> $GITHUB_OUTPUT
+        echo "Version: $VERSION"
+
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y \
+          build-essential \
+          cmake \
+          ninja-build \
+          pkg-config \
+          libgtk-3-dev \
+          libasound2-dev \
+          libjack-jackd2-dev \
+          ladspa-sdk \
+          libcurl4-openssl-dev \
+          libfreetype6-dev \
+          libx11-dev \
+          libxcomposite-dev \
+          libxcursor-dev \
+          libxext-dev \
+          libxinerama-dev \
+          libxrandr-dev \
+          libxrender-dev \
+          libwebkit2gtk-4.1-dev \
+          libglu1-mesa-dev \
+          mesa-common-dev \
+          libfuse2
+
+    - name: Install linuxdeploy
+      run: |
+        wget -q https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+        chmod +x linuxdeploy-x86_64.AppImage
+
+    - name: Install sccache
+      run: |
+        if ! command -v sccache &>/dev/null; then
+          echo "Installing sccache..."
+          wget -q https://github.com/mozilla/sccache/releases/download/v0.8.1/sccache-v0.8.1-x86_64-unknown-linux-musl.tar.gz
+          tar xzf sccache-v0.8.1-x86_64-unknown-linux-musl.tar.gz
+          sudo mv sccache-v0.8.1-x86_64-unknown-linux-musl/sccache /usr/local/bin/
+        fi
+        sccache --version
+
+    - name: Configure CMake
+      run: |
+        cmake -B build -G Ninja \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_INSTALL_PREFIX=/usr \
+          -DMAGDA_BUILD_TESTS=OFF \
+          -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+          -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+
+    - name: Build
+      run: cmake --build build --config Release -j $(nproc)
+
+    - name: Prepare AppDir
+      env:
+        VERSION: ${{ steps.version.outputs.version }}
+      run: |
+        APPDIR="MAGDA.AppDir"
+        mkdir -p "$APPDIR/usr/bin"
+        mkdir -p "$APPDIR/usr/share/icons/hicolor/256x256/apps"
+        mkdir -p "$APPDIR/usr/share/applications"
+
+        # Find and copy the binary (look in artefacts directory)
+        BINARY=$(find build -path "*/magda_daw_app_artefacts/Release/MAGDA" -type f -executable | head -1)
+        if [ -z "$BINARY" ]; then
+          BINARY=$(find build -name "MAGDA" -type f -executable | head -1)
+        fi
+        if [ -z "$BINARY" ]; then
+          echo "Could not find MAGDA binary"
+          find build -type f -executable | head -20
+          exit 1
+        fi
+        echo "Found binary: $BINARY"
+        cp "$BINARY" "$APPDIR/usr/bin/MAGDA"
+
+        # Copy plugin scanner alongside the main binary
+        SCANNER=$(find build -name "magda_plugin_scanner" -type f -executable | head -1)
+        if [ -n "$SCANNER" ]; then
+          echo "Found scanner: $SCANNER"
+          cp "$SCANNER" "$APPDIR/usr/bin/magda_plugin_scanner"
+        else
+          echo "Warning: magda_plugin_scanner not found"
+        fi
+
+        # Copy icon
+        cp assets/app_icon.png "$APPDIR/usr/share/icons/hicolor/256x256/apps/magda.png"
+
+        # Create desktop entry
+        printf '%s\n' \
+          "[Desktop Entry]" \
+          "Type=Application" \
+          "Name=MAGDA" \
+          "Exec=MAGDA" \
+          "Icon=magda" \
+          "Categories=AudioVideo;Audio;" \
+          "Comment=MAGDA Digital Audio Workstation" \
+          > "$APPDIR/usr/share/applications/magda.desktop"
+
+        # Symlinks required by linuxdeploy
+        ln -sf usr/share/applications/magda.desktop "$APPDIR/magda.desktop"
+        ln -sf usr/share/icons/hicolor/256x256/apps/magda.png "$APPDIR/magda.png"
+
+    - name: Create AppImage
+      env:
+        VERSION: ${{ steps.version.outputs.version }}
+      run: |
+        export ARCH=x86_64
+        ./linuxdeploy-x86_64.AppImage \
+          --appdir MAGDA.AppDir \
+          --output appimage
+
+        # Find the generated AppImage (name depends on linuxdeploy version)
+        APPIMAGE_FILE=$(ls -1 *.AppImage | grep -v linuxdeploy | head -1)
+        echo "linuxdeploy produced: $APPIMAGE_FILE"
+        mv "$APPIMAGE_FILE" "MAGDA-${VERSION}-Linux-x86_64.AppImage"
+        chmod +x "MAGDA-${VERSION}-Linux-x86_64.AppImage"
+        echo "AppImage created:"
+        ls -lh "MAGDA-${VERSION}-Linux-x86_64.AppImage"
+
+    - name: Generate checksum
+      env:
+        VERSION: ${{ steps.version.outputs.version }}
+      run: |
+        APPIMAGE="MAGDA-${VERSION}-Linux-x86_64.AppImage"
+        sha256sum "$APPIMAGE" > "${APPIMAGE}.sha256"
+        cat "${APPIMAGE}.sha256"
+
+    - name: Upload artifact
+      uses: actions/upload-artifact@v7
+      with:
+        name: linux-release
+        path: |
+          MAGDA-*-Linux-x86_64.AppImage
+          MAGDA-*-Linux-x86_64.AppImage.sha256
+
+  create-release:
+    needs: [build-macos, build-windows, build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+
+    - name: Generate changelog from commits
+      id: changelog
+      run: |
+        # Find previous tag
+        CURRENT_TAG="v${{ needs.build-macos.outputs.version }}"
+        PREV_TAG=$(git tag --sort=-v:refname | grep -v "$CURRENT_TAG" | head -1)
+        if [ -z "$PREV_TAG" ]; then
+          # No previous tag — list all commits
+          RANGE="HEAD"
+        else
+          RANGE="${PREV_TAG}..HEAD"
+        fi
+        # Build commit log
+        {
+          echo 'body<<CHANGELOG_EOF'
+          echo '## Commits'
+          echo ''
+          git log --format='- %s (%h)' "$RANGE"
+          echo 'CHANGELOG_EOF'
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Download all artifacts
+      uses: actions/download-artifact@v8
+
+    - name: List artifacts
+      run: find . -type f | sort
+
+    - name: Create GitHub Release
+      uses: softprops/action-gh-release@v2
+      with:
+        tag_name: v${{ needs.build-macos.outputs.version }}
+        name: MAGDA v${{ needs.build-macos.outputs.version }}
+        body: ${{ steps.changelog.outputs.body }}
+        draft: false
+        prerelease: ${{ contains(needs.build-macos.outputs.version, '-') }}
+        generate_release_notes: true
+        fail_on_unmatched_files: true
+        files: |
+          macos-release/*
+          windows-x86_64-release/*
+          linux-release/*

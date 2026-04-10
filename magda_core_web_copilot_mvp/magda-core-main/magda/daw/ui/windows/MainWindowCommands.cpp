@@ -1,0 +1,1100 @@
+#include "../../core/ClipCommands.hpp"
+#include "../../core/ClipManager.hpp"
+#include "../../core/Config.hpp"
+#include "../../core/MidiNoteCommands.hpp"
+#include "../../core/SelectionManager.hpp"
+#include "../../core/TrackCommands.hpp"
+#include "../../core/TrackManager.hpp"
+#include "../../core/TrackPropertyCommands.hpp"
+#include "../../core/UndoManager.hpp"
+#include "../debug/DebugDialog.hpp"
+#include "../state/TimelineController.hpp"
+#include "../state/TimelineEvents.hpp"
+#include "../views/MainView.hpp"
+#include "../views/MixerView.hpp"
+#include "MainWindow.hpp"
+#include "audio/AudioBridge.hpp"
+#include "core/LinkModeManager.hpp"
+#include "core/ViewModeController.hpp"
+#include "engine/TracktionEngineWrapper.hpp"
+
+namespace magda {
+
+// ============================================================================
+// Command Handling Implementation
+// ============================================================================
+
+void MainWindow::MainComponent::getAllCommands(juce::Array<juce::CommandID>& commands) {
+    using namespace CommandIDs;
+
+    const juce::CommandID allCommands[] = {
+        // Edit menu
+        undo, redo, cut, copy, paste, duplicate, deleteCmd, selectAll, splitOrTrim, joinClips,
+        renderClip, renderTimeSelection, setLoopFromClip, toggleClipLoop,
+        // File menu
+        newProject, openProject, saveProject, saveProjectAs, exportAudio,
+        // Transport
+        play, stop, record, goToStart, goToEnd,
+        // Track
+        newAudioTrack, newMidiTrack, deleteTrack,
+        // View
+        zoom, toggleArrangeSession,
+        // Help
+        showHelp, about};
+
+    commands.addArray(allCommands, juce::numElementsInArray(allCommands));
+}
+
+void MainWindow::MainComponent::getCommandInfo(juce::CommandID commandID,
+                                               juce::ApplicationCommandInfo& result) {
+    using namespace CommandIDs;
+
+    switch (commandID) {
+        case undo:
+            result.setInfo("Undo", "Undo the last action", "Edit", 0);
+            result.addDefaultKeypress('z', juce::ModifierKeys::commandModifier);
+            break;
+
+        case redo:
+            result.setInfo("Redo", "Redo the last undone action", "Edit", 0);
+            result.addDefaultKeypress('z', juce::ModifierKeys::commandModifier |
+                                               juce::ModifierKeys::shiftModifier);
+            break;
+
+        case cut:
+            result.setInfo("Cut", "Cut selected clips to clipboard", "Edit", 0);
+            result.addDefaultKeypress('x', juce::ModifierKeys::commandModifier);
+            break;
+
+        case copy:
+            result.setInfo("Copy", "Copy selected clips to clipboard", "Edit", 0);
+            result.addDefaultKeypress('c', juce::ModifierKeys::commandModifier);
+            break;
+
+        case paste:
+            result.setInfo("Paste", "Paste clips from clipboard", "Edit", 0);
+            result.addDefaultKeypress('v', juce::ModifierKeys::commandModifier);
+            break;
+
+        case duplicate:
+            result.setInfo("Duplicate", "Duplicate selected clips", "Edit", 0);
+            result.addDefaultKeypress('d', juce::ModifierKeys::commandModifier);
+            break;
+
+        case deleteCmd:
+            result.setInfo("Delete", "Delete selected clips", "Edit", 0);
+            result.addDefaultKeypress(juce::KeyPress::deleteKey, 0);
+            result.addDefaultKeypress(juce::KeyPress::backspaceKey, 0);
+            break;
+
+        case selectAll:
+            result.setInfo("Select All", "Select all clips", "Edit", 0);
+            result.addDefaultKeypress('a', juce::ModifierKeys::commandModifier);
+            break;
+
+        case splitOrTrim:
+            result.setInfo("Split / Trim", "Split clips at cursor, or trim to time selection",
+                           "Edit", 0);
+            result.addDefaultKeypress('e', juce::ModifierKeys::commandModifier);
+            break;
+
+        case joinClips:
+            result.setInfo("Join Clips", "Join two adjacent clips into one", "Edit", 0);
+            result.addDefaultKeypress('j', juce::ModifierKeys::commandModifier);
+            break;
+
+        case renderClip:
+            result.setInfo("Render Clip", "Render selected clips to audio", "Edit", 0);
+            result.addDefaultKeypress('b', juce::ModifierKeys::commandModifier);
+            break;
+
+        case renderTimeSelection:
+            result.setInfo("Render Time Selection",
+                           "Consolidate time selection to a single clip per track", "Edit", 0);
+            result.addDefaultKeypress('b', juce::ModifierKeys::commandModifier |
+                                               juce::ModifierKeys::shiftModifier);
+            break;
+
+        case setLoopFromClip:
+            result.setInfo("Set Loop from Clip", "Set transport loop to selected clip bounds",
+                           "Edit", 0);
+            result.addDefaultKeypress('l', juce::ModifierKeys::commandModifier |
+                                               juce::ModifierKeys::shiftModifier);
+            break;
+
+        case toggleClipLoop:
+            result.setInfo("Toggle Clip Loop", "Toggle loop on/off for selected clip", "Edit", 0);
+            result.addDefaultKeypress('l', juce::ModifierKeys::commandModifier);
+            break;
+
+        // File menu
+        case newProject:
+            result.setInfo("New Project", "Create a new project", "File", 0);
+            break;
+        case openProject:
+            result.setInfo("Open Project", "Open an existing project", "File", 0);
+            break;
+        case saveProject:
+            result.setInfo("Save Project", "Save the current project", "File", 0);
+            result.addDefaultKeypress('s', juce::ModifierKeys::commandModifier);
+            break;
+        case saveProjectAs:
+            result.setInfo("Save As", "Save the project with a new name", "File", 0);
+            result.addDefaultKeypress('s', juce::ModifierKeys::commandModifier |
+                                               juce::ModifierKeys::shiftModifier);
+            break;
+        case exportAudio:
+            result.setInfo("Export Audio", "Export project to audio file", "File", 0);
+            break;
+
+        // Transport
+        case play:
+            result.setInfo("Play", "Start playback", "Transport", 0);
+            break;
+        case stop:
+            result.setInfo("Stop", "Stop playback", "Transport", 0);
+            break;
+        case record:
+            result.setInfo("Record", "Start recording", "Transport", 0);
+            break;
+        case goToStart:
+            result.setInfo("Go to Start", "Move playhead to start", "Transport", 0);
+            break;
+        case goToEnd:
+            result.setInfo("Go to End", "Move playhead to end", "Transport", 0);
+            break;
+
+        // Track
+        case newAudioTrack:
+            result.setInfo("New Audio Track", "Add a new audio track", "Track", 0);
+            break;
+        case newMidiTrack:
+            result.setInfo("New MIDI Track", "Add a new MIDI track", "Track", 0);
+            break;
+        case deleteTrack:
+            result.setInfo("Delete Track", "Delete selected track", "Track", 0);
+            break;
+
+        // View
+        case zoom:
+            result.setInfo("Zoom", "Zoom controls", "View", 0);
+            break;
+        case toggleArrangeSession:
+            result.setInfo("Toggle Arrange/Session", "Switch between arrange and session view",
+                           "View", 0);
+            break;
+
+        // Help
+        case showHelp:
+            result.setInfo("Help", "Show help documentation", "Help", 0);
+            break;
+        case about:
+            result.setInfo("About", "About this application", "Help", 0);
+            break;
+
+        default:
+            break;
+    }
+}
+
+bool MainWindow::MainComponent::perform(const InvocationInfo& info) {
+    using namespace CommandIDs;
+
+    auto& clipManager = ClipManager::getInstance();
+    auto& selectionManager = SelectionManager::getInstance();
+    auto selectedClips = selectionManager.getSelectedClips();
+
+    // Helper: resolve time selection track indices to TrackIds
+    auto resolveTimeSelectionTrackIds = [this]() -> std::vector<TrackId> {
+        std::vector<TrackId> trackIds;
+        if (!mainView)
+            return trackIds;
+        const auto& sel = mainView->getTimelineController().getState().selection;
+        auto visibleTracks = TrackManager::getInstance().getVisibleTracks(
+            ViewModeController::getInstance().getViewMode());
+        if (sel.isAllTracks()) {
+            trackIds = visibleTracks;
+        } else {
+            for (int idx : sel.trackIndices) {
+                if (idx >= 0 && idx < static_cast<int>(visibleTracks.size()))
+                    trackIds.push_back(visibleTracks[idx]);
+            }
+        }
+        return trackIds;
+    };
+
+    // Helper: check if time selection is active and visible
+    auto hasActiveTimeSelection = [this]() -> bool {
+        if (!mainView)
+            return false;
+        const auto& sel = mainView->getTimelineController().getState().selection;
+        return sel.isActive() && !sel.visuallyHidden;
+    };
+
+    switch (info.commandID) {
+        case undo:
+            UndoManager::getInstance().undo();
+            return true;
+
+        case redo:
+            UndoManager::getInstance().redo();
+            return true;
+
+        case cut: {
+            // Check note selection first
+            const auto& noteSel = selectionManager.getNoteSelection();
+            if (noteSel.isValid()) {
+                clipManager.copyNotesToClipboard(noteSel.clipId, noteSel.noteIndices);
+                auto cmd = std::make_unique<DeleteMultipleMidiNotesCommand>(noteSel.clipId,
+                                                                            noteSel.noteIndices);
+                UndoManager::getInstance().executeCommand(std::move(cmd));
+                selectionManager.clearNoteSelection();
+                return true;
+            }
+            if (!selectedClips.empty()) {
+                clipManager.copyToClipboard(selectedClips);
+                if (selectedClips.size() > 1)
+                    UndoManager::getInstance().beginCompoundOperation("Cut Clips");
+                for (auto clipId : selectedClips) {
+                    auto cmd = std::make_unique<DeleteClipCommand>(clipId);
+                    UndoManager::getInstance().executeCommand(std::move(cmd));
+                }
+                if (selectedClips.size() > 1)
+                    UndoManager::getInstance().endCompoundOperation();
+                selectionManager.clearSelection();
+            }
+            return true;
+        }
+
+        case copy: {
+            // Time selection copy takes priority
+            if (hasActiveTimeSelection()) {
+                const auto& state = mainView->getTimelineController().getState();
+                auto trackIds = resolveTimeSelectionTrackIds();
+                clipManager.copyTimeRangeToClipboard(
+                    state.selection.startTime, state.selection.endTime, trackIds, state.tempo.bpm);
+                return true;
+            }
+            const auto& noteSel = selectionManager.getNoteSelection();
+            if (noteSel.isValid()) {
+                clipManager.copyNotesToClipboard(noteSel.clipId, noteSel.noteIndices);
+                return true;
+            }
+            if (!selectedClips.empty()) {
+                clipManager.copyToClipboard(selectedClips);
+            }
+            return true;
+        }
+
+        case paste: {
+            // Note paste takes priority if we have notes in clipboard
+            if (clipManager.hasNotesInClipboard()) {
+                // Determine target clip: use the currently selected clip
+                ClipId targetClipId = clipManager.getSelectedClip();
+                if (targetClipId == INVALID_CLIP_ID) {
+                    // Try note selection's clip
+                    const auto& noteSel = selectionManager.getNoteSelection();
+                    if (noteSel.isValid()) {
+                        targetClipId = noteSel.clipId;
+                    }
+                }
+                const auto* targetClip = clipManager.getClip(targetClipId);
+                if (targetClip && targetClip->type == ClipType::MIDI) {
+                    // Determine paste position: use edit cursor if available, else original
+                    // position
+                    double pasteOffset = clipManager.getNoteClipboardMinBeat();
+                    if (mainView) {
+                        const auto& state = mainView->getTimelineController().getState();
+                        if (state.editCursorPosition >= 0) {
+                            double bpm = state.tempo.bpm;
+                            double editCursorBeats = state.editCursorPosition * bpm / 60.0;
+                            double clipStartBeats = targetClip->getStartBeats(bpm);
+                            pasteOffset = editCursorBeats - clipStartBeats;
+                            if (pasteOffset < 0)
+                                pasteOffset = 0;
+                        }
+                    }
+                    const auto& clipboard = clipManager.getNoteClipboard();
+                    std::vector<MidiNote> notesToPaste;
+                    notesToPaste.reserve(clipboard.size());
+                    for (const auto& note : clipboard) {
+                        MidiNote n = note;
+                        n.startBeat += pasteOffset;
+                        notesToPaste.push_back(n);
+                    }
+
+                    auto cmd = std::make_unique<AddMultipleMidiNotesCommand>(
+                        targetClipId, std::move(notesToPaste), "Paste MIDI Notes");
+                    auto* cmdPtr = cmd.get();
+                    UndoManager::getInstance().executeCommand(std::move(cmd));
+
+                    // Select pasted notes
+                    const auto& inserted = cmdPtr->getInsertedIndices();
+                    if (!inserted.empty()) {
+                        selectionManager.selectNotes(
+                            targetClipId, std::vector<size_t>(inserted.begin(), inserted.end()));
+                    }
+                    return true;
+                }
+            }
+            if (clipManager.hasClipsInClipboard()) {
+                auto viewMode = ViewModeController::getInstance().getViewMode();
+
+                if (viewMode == ViewMode::Live) {
+                    // Session view: paste into first empty slot on selected track
+                    TrackId targetTrack = selectionManager.getSelectedTrack();
+                    if (targetTrack == INVALID_TRACK_ID) {
+                        auto visibleTracks = TrackManager::getInstance().getVisibleTracks(viewMode);
+                        if (!visibleTracks.empty())
+                            targetTrack = visibleTracks.front();
+                    }
+
+                    // Find first empty scene slot on the target track
+                    int targetScene = 0;
+                    for (int s = 0; s < 128; ++s) {
+                        if (clipManager.getClipInSlot(targetTrack, s) == INVALID_CLIP_ID) {
+                            targetScene = s;
+                            break;
+                        }
+                    }
+
+                    auto cmd = std::make_unique<PasteClipCommand>(0.0, targetTrack,
+                                                                  ClipView::Session, targetScene);
+                    auto* cmdPtr = cmd.get();
+                    UndoManager::getInstance().executeCommand(std::move(cmd));
+
+                    const auto& pastedClips = cmdPtr->getPastedClipIds();
+                    if (!pastedClips.empty()) {
+                        std::unordered_set<ClipId> newSelection(pastedClips.begin(),
+                                                                pastedClips.end());
+                        selectionManager.selectClips(newSelection);
+                    }
+                } else {
+                    // Arrangement view: paste at edit cursor position
+                    double pasteTime = 0.0;
+                    if (mainView) {
+                        const auto& state = mainView->getTimelineController().getState();
+                        pasteTime = state.editCursorPosition;
+                        if (pasteTime < 0) {
+                            pasteTime = state.playhead.editPosition;
+                        }
+                        if (pasteTime < 0) {
+                            pasteTime = 0.0;
+                        }
+                    }
+
+                    auto cmd = std::make_unique<PasteClipCommand>(pasteTime, INVALID_TRACK_ID,
+                                                                  ClipView::Arrangement);
+                    auto* cmdPtr = cmd.get();
+                    UndoManager::getInstance().executeCommand(std::move(cmd));
+
+                    const auto& pastedClips = cmdPtr->getPastedClipIds();
+                    if (!pastedClips.empty()) {
+                        std::unordered_set<ClipId> newSelection(pastedClips.begin(),
+                                                                pastedClips.end());
+                        selectionManager.selectClips(newSelection);
+                    }
+                }
+            }
+            return true;
+        }
+
+        case duplicate: {
+            // Time selection duplicate: copy time range, paste at endTime
+            if (hasActiveTimeSelection()) {
+                const auto& state = mainView->getTimelineController().getState();
+                const auto& sel = state.selection;
+                auto trackIds = resolveTimeSelectionTrackIds();
+                clipManager.copyTimeRangeToClipboard(sel.startTime, sel.endTime, trackIds,
+                                                     state.tempo.bpm);
+                if (clipManager.hasClipsInClipboard()) {
+                    auto cmd = std::make_unique<PasteClipCommand>(sel.endTime);
+                    UndoManager::getInstance().executeCommand(std::move(cmd));
+
+                    // Clear clip selection so the time selection stays as active context
+                    selectionManager.clearSelection();
+
+                    // Move time selection to the duplicated region
+                    double duration = sel.endTime - sel.startTime;
+                    auto& timelineController = mainView->getTimelineController();
+                    timelineController.dispatch(SetTimeSelectionEvent{
+                        sel.endTime, sel.endTime + duration, sel.trackIndices});
+                }
+                return true;
+            }
+            const auto& noteSel = selectionManager.getNoteSelection();
+            if (noteSel.isValid()) {
+                const auto* clip = clipManager.getClip(noteSel.clipId);
+                if (clip && clip->type == ClipType::MIDI) {
+                    // Read selected notes and compute offset (place duplicates right after
+                    // originals)
+                    double minStart = std::numeric_limits<double>::max();
+                    double maxEnd = 0.0;
+                    std::vector<MidiNote> notesToDuplicate;
+                    for (size_t idx : noteSel.noteIndices) {
+                        if (idx < clip->midiNotes.size()) {
+                            const auto& note = clip->midiNotes[idx];
+                            notesToDuplicate.push_back(note);
+                            minStart = std::min(minStart, note.startBeat);
+                            maxEnd = std::max(maxEnd, note.startBeat + note.lengthBeats);
+                        }
+                    }
+                    if (!notesToDuplicate.empty()) {
+                        double offset = maxEnd - minStart;
+                        for (auto& note : notesToDuplicate) {
+                            note.startBeat += offset;
+                        }
+                        auto cmd = std::make_unique<AddMultipleMidiNotesCommand>(
+                            noteSel.clipId, std::move(notesToDuplicate), "Duplicate MIDI Notes");
+                        auto* cmdPtr = cmd.get();
+                        UndoManager::getInstance().executeCommand(std::move(cmd));
+
+                        const auto& inserted = cmdPtr->getInsertedIndices();
+                        if (!inserted.empty()) {
+                            selectionManager.selectNotes(
+                                noteSel.clipId,
+                                std::vector<size_t>(inserted.begin(), inserted.end()));
+                        }
+                    }
+                }
+                return true;
+            }
+            if (!selectedClips.empty()) {
+                std::vector<ClipId> newClips;
+                if (selectedClips.size() > 1) {
+                    UndoManager::getInstance().beginCompoundOperation("Duplicate Clips");
+                }
+                for (auto clipId : selectedClips) {
+                    auto cmd = std::make_unique<DuplicateClipCommand>(clipId);
+                    auto* cmdPtr = cmd.get();
+                    UndoManager::getInstance().executeCommand(std::move(cmd));
+                    ClipId newId = cmdPtr->getDuplicatedClipId();
+                    if (newId != INVALID_CLIP_ID) {
+                        newClips.push_back(newId);
+                    }
+                }
+                if (selectedClips.size() > 1) {
+                    UndoManager::getInstance().endCompoundOperation();
+                }
+                if (!newClips.empty()) {
+                    std::unordered_set<ClipId> newSelection(newClips.begin(), newClips.end());
+                    selectionManager.selectClips(newSelection);
+                }
+            }
+            return true;
+        }
+
+        case deleteCmd: {
+            // Note selection takes priority — user is actively editing in the piano roll
+            const auto& noteSel = selectionManager.getNoteSelection();
+            if (noteSel.isValid()) {
+                auto cmd = std::make_unique<DeleteMultipleMidiNotesCommand>(noteSel.clipId,
+                                                                            noteSel.noteIndices);
+                UndoManager::getInstance().executeCommand(std::move(cmd));
+                selectionManager.clearNoteSelection();
+                return true;
+            }
+            // Time selection delete (no ripple — clips after selection stay in place)
+            if (hasActiveTimeSelection()) {
+                const auto& state = mainView->getTimelineController().getState();
+                const auto& sel = state.selection;
+                auto trackIds = resolveTimeSelectionTrackIds();
+                auto cmd = std::make_unique<DeleteTimeSelectionCommand>(sel.startTime, sel.endTime,
+                                                                        trackIds, state.tempo.bpm);
+                UndoManager::getInstance().executeCommand(std::move(cmd));
+
+                // Move edit cursor to deletion point and clear selection
+                auto& timelineController = mainView->getTimelineController();
+                timelineController.dispatch(SetEditCursorEvent{sel.startTime});
+                timelineController.dispatch(ClearTimeSelectionEvent{});
+                return true;
+            }
+            if (!selectedClips.empty()) {
+                if (selectedClips.size() > 1) {
+                    UndoManager::getInstance().beginCompoundOperation("Delete Clips");
+                }
+                for (auto clipId : selectedClips) {
+                    auto cmd = std::make_unique<DeleteClipCommand>(clipId);
+                    UndoManager::getInstance().executeCommand(std::move(cmd));
+                }
+                if (selectedClips.size() > 1) {
+                    UndoManager::getInstance().endCompoundOperation();
+                }
+                selectionManager.clearSelection();
+                return true;
+            }
+            // No notes or clips selected — delete selected track(s)
+            const auto& selectedTracks = selectionManager.getSelectedTracks();
+            if (!selectedTracks.empty()) {
+                if (Config::getInstance().getConfirmTrackDelete()) {
+                    auto trackIds = selectedTracks;  // copy for lambda capture
+                    juce::String message;
+                    if (trackIds.size() == 1) {
+                        auto* trackInfo = TrackManager::getInstance().getTrack(*trackIds.begin());
+                        juce::String trackName = trackInfo ? trackInfo->name : "this track";
+                        message = "Are you sure you want to delete \"" + trackName + "\"?";
+                    } else {
+                        message = "Are you sure you want to delete " +
+                                  juce::String(static_cast<int>(trackIds.size())) + " tracks?";
+                    }
+                    juce::AlertWindow::showOkCancelBox(
+                        juce::AlertWindow::WarningIcon, "Delete Track(s)", message, "Delete",
+                        "Cancel", nullptr,
+                        juce::ModalCallbackFunction::create([trackIds](int result) {
+                            if (result == 1) {
+                                if (trackIds.size() > 1)
+                                    UndoManager::getInstance().beginCompoundOperation(
+                                        "Delete Tracks");
+                                for (auto id : trackIds) {
+                                    auto cmd = std::make_unique<DeleteTrackCommand>(id);
+                                    UndoManager::getInstance().executeCommand(std::move(cmd));
+                                }
+                                if (trackIds.size() > 1)
+                                    UndoManager::getInstance().endCompoundOperation();
+                                SelectionManager::getInstance().clearSelection();
+                            }
+                        }));
+                } else {
+                    if (selectedTracks.size() > 1)
+                        UndoManager::getInstance().beginCompoundOperation("Delete Tracks");
+                    for (auto trackId : selectedTracks) {
+                        auto cmd = std::make_unique<DeleteTrackCommand>(trackId);
+                        UndoManager::getInstance().executeCommand(std::move(cmd));
+                    }
+                    if (selectedTracks.size() > 1)
+                        UndoManager::getInstance().endCompoundOperation();
+                    selectionManager.clearSelection();
+                }
+                return true;
+            }
+            return true;
+        }
+
+        case selectAll: {
+            // If a note selection is active, select all notes in that clip
+            if (selectionManager.hasNoteSelection()) {
+                auto clipId = selectionManager.getNoteSelection().clipId;
+                const auto* clip = clipManager.getClip(clipId);
+                if (clip && clip->type == ClipType::MIDI) {
+                    std::vector<size_t> allIndices;
+                    for (size_t i = 0; i < clip->midiNotes.size(); ++i)
+                        allIndices.push_back(i);
+                    selectionManager.selectNotes(clipId, allIndices);
+                    return true;
+                }
+            }
+            // Fallback: select all arrangement clips
+            const auto& allClips = clipManager.getArrangementClips();
+            std::unordered_set<ClipId> allClipIds;
+            for (const auto& clip : allClips) {
+                allClipIds.insert(clip.id);
+            }
+            selectionManager.selectClips(allClipIds);
+        }
+            return true;
+
+        case joinClips:
+            if (selectedClips.size() >= 2) {
+                // Sort clips by start time
+                std::vector<ClipId> sortedClips(selectedClips.begin(), selectedClips.end());
+                std::sort(sortedClips.begin(), sortedClips.end(), [&](ClipId a, ClipId b) {
+                    auto* ca = clipManager.getClip(a);
+                    auto* cb = clipManager.getClip(b);
+                    if (!ca || !cb)
+                        return false;
+                    return ca->startTime < cb->startTime;
+                });
+
+                double tempo =
+                    mainView ? mainView->getTimelineController().getState().tempo.bpm : 120.0;
+
+                // Join sequentially: left absorbs right, then result absorbs next, etc.
+                if (sortedClips.size() > 2) {
+                    UndoManager::getInstance().beginCompoundOperation("Join Clips");
+                }
+
+                ClipId leftId = sortedClips[0];
+                bool allJoined = true;
+                for (size_t i = 1; i < sortedClips.size(); ++i) {
+                    auto cmd = std::make_unique<JoinClipsCommand>(leftId, sortedClips[i], tempo);
+                    if (cmd->canExecute()) {
+                        UndoManager::getInstance().executeCommand(std::move(cmd));
+                    } else {
+                        allJoined = false;
+                        break;
+                    }
+                }
+
+                if (sortedClips.size() > 2) {
+                    UndoManager::getInstance().endCompoundOperation();
+                }
+
+                if (allJoined) {
+                    selectionManager.selectClips({leftId});
+                }
+            }
+            return true;
+
+        case splitOrTrim:
+            // Cmd+E: If time selection exists → trim clips to selection
+            //        Otherwise → split clips at edit cursor
+            if (mainView) {
+                const auto& state = mainView->getTimelineController().getState();
+                double tempo = state.tempo.bpm;
+
+                if (!state.selection.visuallyHidden && state.selection.isActive()) {
+                    // TIME SELECTION EXISTS → Split clips at selection boundaries
+                    double trimStart = state.selection.startTime;
+                    double trimEnd = state.selection.endTime;
+
+                    std::vector<ClipId> clipsToSplit;
+                    if (!selectedClips.empty()) {
+                        clipsToSplit.assign(selectedClips.begin(), selectedClips.end());
+                    } else {
+                        for (const auto& clip : clipManager.getArrangementClips()) {
+                            double clipEnd = clip.startTime + clip.length;
+                            if (clip.startTime < trimEnd && clipEnd > trimStart) {
+                                clipsToSplit.push_back(clip.id);
+                            }
+                        }
+                    }
+
+                    if (!clipsToSplit.empty()) {
+                        UndoManager::getInstance().beginCompoundOperation("Split at Selection");
+
+                        std::vector<ClipId> centerClips;
+
+                        for (auto clipId : clipsToSplit) {
+                            const auto* clip = clipManager.getClip(clipId);
+                            if (!clip)
+                                continue;
+
+                            double clipEnd = clip->startTime + clip->length;
+                            if (clip->startTime >= trimEnd || clipEnd <= trimStart)
+                                continue;
+
+                            ClipId currentClipId = clipId;
+
+                            // Split at left edge if clip extends before selection
+                            if (clip->startTime < trimStart && trimStart < clipEnd) {
+                                auto splitCmd = std::make_unique<SplitClipCommand>(
+                                    currentClipId, trimStart, tempo);
+                                auto* cmdPtr = splitCmd.get();
+                                UndoManager::getInstance().executeCommand(std::move(splitCmd));
+                                currentClipId = cmdPtr->getRightClipId();
+
+                                clip = clipManager.getClip(currentClipId);
+                                if (!clip)
+                                    continue;
+                                clipEnd = clip->startTime + clip->length;
+                            }
+
+                            // Split at right edge if clip extends after selection
+                            if (trimEnd < clipEnd) {
+                                auto splitCmd = std::make_unique<SplitClipCommand>(currentClipId,
+                                                                                   trimEnd, tempo);
+                                UndoManager::getInstance().executeCommand(std::move(splitCmd));
+                            }
+
+                            centerClips.push_back(currentClipId);
+                        }
+
+                        UndoManager::getInstance().endCompoundOperation();
+
+                        // Select the center clips
+                        if (!centerClips.empty()) {
+                            std::unordered_set<ClipId> newSelection(centerClips.begin(),
+                                                                    centerClips.end());
+                            selectionManager.selectClips(newSelection);
+                        }
+
+                        // Move cursor to end of selection
+                        auto& timelineController = mainView->getTimelineController();
+                        timelineController.dispatch(SetEditCursorEvent{trimEnd});
+                    }
+                } else {
+                    // NO TIME SELECTION → Split at edit cursor
+                    // If clips are selected, split those; otherwise split the clip
+                    // under the cursor on the selected track
+                    double splitTime = state.editCursorPosition;
+                    if (splitTime >= 0) {
+                        const auto& selectedClips = selectionManager.getSelectedClips();
+                        std::vector<ClipId> clipsToSplit;
+
+                        if (!selectedClips.empty()) {
+                            for (auto cid : selectedClips) {
+                                const auto* clip = clipManager.getClip(cid);
+                                if (clip && splitTime > clip->startTime &&
+                                    splitTime < clip->startTime + clip->length) {
+                                    clipsToSplit.push_back(cid);
+                                }
+                            }
+                        } else {
+                            // No clip selection — split clip under cursor on selected track
+                            TrackId selectedTrack = selectionManager.getSelectedTrack();
+                            ClipId cid = clipManager.getClipAtPosition(selectedTrack, splitTime);
+                            if (cid != INVALID_CLIP_ID)
+                                clipsToSplit.push_back(cid);
+                        }
+
+                        if (!clipsToSplit.empty()) {
+                            if (clipsToSplit.size() > 1) {
+                                UndoManager::getInstance().beginCompoundOperation("Split Clips");
+                            }
+                            for (auto cid : clipsToSplit) {
+                                auto cmd =
+                                    std::make_unique<SplitClipCommand>(cid, splitTime, tempo);
+                                UndoManager::getInstance().executeCommand(std::move(cmd));
+                            }
+                            if (clipsToSplit.size() > 1) {
+                                UndoManager::getInstance().endCompoundOperation();
+                            }
+                        }
+                    }
+                }
+            }
+            return true;
+
+        case renderClip: {
+            auto* engine = dynamic_cast<TracktionEngineWrapper*>(getAudioEngine());
+            if (!engine || selectedClips.empty())
+                return true;
+
+            std::vector<ClipId> audioClips;
+            for (auto cid : selectedClips) {
+                auto* c = clipManager.getClip(cid);
+                if (c && c->type == ClipType::Audio)
+                    audioClips.push_back(cid);
+            }
+
+            if (!audioClips.empty()) {
+                if (audioClips.size() > 1)
+                    UndoManager::getInstance().beginCompoundOperation("Render Clips");
+
+                std::vector<ClipId> newClips;
+                for (auto cid : audioClips) {
+                    auto cmd = std::make_unique<RenderClipCommand>(cid, engine);
+                    auto* cmdPtr = cmd.get();
+                    UndoManager::getInstance().executeCommand(std::move(cmd));
+                    if (cmdPtr->wasSuccessful())
+                        newClips.push_back(cmdPtr->getNewClipId());
+                }
+
+                if (audioClips.size() > 1)
+                    UndoManager::getInstance().endCompoundOperation();
+
+                if (!newClips.empty()) {
+                    std::unordered_set<ClipId> newSelection(newClips.begin(), newClips.end());
+                    selectionManager.selectClips(newSelection);
+                }
+            }
+            return true;
+        }
+
+        case renderTimeSelection: {
+            auto* engine = dynamic_cast<TracktionEngineWrapper*>(getAudioEngine());
+            if (!engine || !mainView)
+                return true;
+
+            const auto& state = mainView->getTimelineController().getState();
+            if (!state.selection.isActive() || state.selection.visuallyHidden)
+                return true;
+
+            auto visibleTracks = TrackManager::getInstance().getVisibleTracks(
+                ViewModeController::getInstance().getViewMode());
+
+            std::vector<TrackId> trackIds;
+            if (state.selection.isAllTracks()) {
+                trackIds = visibleTracks;
+            } else {
+                for (int idx : state.selection.trackIndices) {
+                    if (idx >= 0 && idx < static_cast<int>(visibleTracks.size()))
+                        trackIds.push_back(visibleTracks[idx]);
+                }
+            }
+
+            if (!trackIds.empty()) {
+                auto cmd = std::make_unique<RenderTimeSelectionCommand>(
+                    state.selection.startTime, state.selection.endTime, trackIds, engine);
+                auto* cmdPtr = cmd.get();
+                UndoManager::getInstance().executeCommand(std::move(cmd));
+
+                if (cmdPtr->wasSuccessful()) {
+                    const auto& newIds = cmdPtr->getNewClipIds();
+                    std::unordered_set<ClipId> newSelection(newIds.begin(), newIds.end());
+                    selectionManager.selectClips(newSelection);
+                }
+            }
+            return true;
+        }
+
+        case setLoopFromClip: {
+            ClipId selectedClipId = selectionManager.getSelectedClip();
+            if (selectedClipId != INVALID_CLIP_ID) {
+                const auto* clip = clipManager.getClip(selectedClipId);
+                if (clip && mainView) {
+                    mainView->getTimelineController().dispatch(
+                        SetLoopRegionEvent{clip->startTime, clip->getEndTime()});
+                }
+            }
+            return true;
+        }
+
+        case toggleClipLoop: {
+            auto selectedClips = selectionManager.getSelectedClips();
+            if (!selectedClips.empty()) {
+                double bpm = 120.0;
+                if (mainView)
+                    bpm = mainView->getTimelineController().getState().tempo.bpm;
+
+                for (auto clipId : selectedClips) {
+                    auto* clip = clipManager.getClip(clipId);
+                    if (clip)
+                        clipManager.setClipLoopEnabled(clipId, !clip->loopEnabled, bpm);
+                }
+            }
+            return true;
+        }
+
+        case play:
+            if (mainView) {
+                if (mainView->getTimelineController().getState().playhead.isPlaying)
+                    mainView->getTimelineController().dispatch(StopPlaybackEvent{});
+                else
+                    mainView->getTimelineController().dispatch(StartPlaybackEvent{});
+            }
+            return true;
+
+        case stop:
+            if (mainView)
+                mainView->getTimelineController().dispatch(StopPlaybackEvent{});
+            return true;
+
+        default:
+            return false;
+    }
+}
+
+bool MainWindow::MainComponent::keyPressed(const juce::KeyPress& key) {
+    // Let command manager handle registered shortcuts first
+    auto commandID = commandManager.getKeyMappings()->findCommandForKeyPress(key);
+    if (commandID != 0) {
+        return commandManager.invokeDirectly(commandID, false);
+    }
+
+    // Space: Toggle play/stop
+    if (key == juce::KeyPress::spaceKey) {
+        if (mainView) {
+            if (mainView->getTimelineController().getState().playhead.isPlaying)
+                mainView->getTimelineController().dispatch(StopPlaybackEvent{});
+            else
+                mainView->getTimelineController().dispatch(StartPlaybackEvent{});
+        }
+        return true;
+    }
+
+    // ESC: Exit link mode and clear edit cursor
+    if (key == juce::KeyPress::escapeKey) {
+        LinkModeManager::getInstance().exitAllLinkModes();
+        if (auto* controller = TimelineController::getCurrent()) {
+            if (controller->getState().editCursorPosition >= 0.0) {
+                controller->dispatch(SetEditCursorEvent{-1.0});
+            }
+        }
+        return true;
+    }
+
+    // Cmd/Ctrl+Shift+Alt+D: Open Debug Dialog
+    if (key ==
+        juce::KeyPress('d',
+                       juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier |
+                           juce::ModifierKeys::altModifier,
+                       0)) {
+        daw::ui::DebugDialog::show();
+        return true;
+    }
+
+    // Cmd/Ctrl+Shift+D: Duplicate selected track without content (header only)
+    if (key ==
+        juce::KeyPress('d', juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier,
+                       0)) {
+        TrackId selectedTrack = SelectionManager::getInstance().getSelectedTrack();
+        if (selectedTrack != INVALID_TRACK_ID) {
+            auto cmd = std::make_unique<DuplicateTrackCommand>(selectedTrack, false);
+            UndoManager::getInstance().executeCommand(std::move(cmd));
+            return true;
+        }
+        return false;
+    }
+
+    // Cmd/Ctrl+Shift+A: Audio Test - Two tracks with -12dB each (expect -6dB on master)
+    if (key ==
+        juce::KeyPress('a', juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier,
+                       0)) {
+        auto* teWrapper = dynamic_cast<TracktionEngineWrapper*>(audioEngine_.get());
+        if (teWrapper) {
+            auto* bridge = teWrapper->getAudioBridge();
+            if (bridge) {
+                auto& tm = TrackManager::getInstance();
+
+                // -12dB as linear gain = 10^(-12/20) = 0.251
+                const float minus12dB = 0.251189f;
+
+                // Create two tracks with tone generators, faders at -12dB each
+                // When summed, two -12dB signals = -6dB on master
+                for (int i = 0; i < 2; ++i) {
+                    TrackId trackId =
+                        tm.createTrack("Tone " + std::to_string(i + 1), TrackType::Audio);
+
+                    // Load tone generator at full level (0dB)
+                    auto plugin = bridge->loadBuiltInPlugin(trackId, "tone");
+                    if (plugin) {
+                        auto params = plugin->getAutomatableParameters();
+                        for (auto* param : params) {
+                            if (param->getParameterName().containsIgnoreCase("freq")) {
+                                // Use slightly different frequencies to hear both
+                                float freq = (i == 0) ? 0.4f : 0.45f;  // ~350Hz and ~400Hz
+                                param->setParameter(freq, juce::dontSendNotification);
+                            } else if (param->getParameterName().containsIgnoreCase("level")) {
+                                // Full level (0dB) from plugin
+                                param->setParameter(1.0f, juce::dontSendNotification);
+                            }
+                        }
+                    }
+
+                    // Set track fader to -12dB
+                    UndoManager::getInstance().executeCommand(
+                        std::make_unique<SetTrackVolumeCommand>(trackId, minus12dB));
+                    DBG("Track " << trackId << ": tone @ 0dB, fader @ -12dB");
+                }
+
+                // Start playback
+                teWrapper->play();
+                DBG("Audio test: 2 tracks @ -12dB each, expect -6dB on master");
+            }
+        }
+        return true;
+    }
+
+    // Cmd/Ctrl+Shift+T: Add Group Track (through undo system)
+    if (key ==
+        juce::KeyPress('t', juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier,
+                       0)) {
+        TrackId selectedTrack = SelectionManager::getInstance().getSelectedTrack();
+        auto cmd =
+            std::make_unique<CreateTrackCommand>(TrackType::Group, juce::String(), selectedTrack);
+        UndoManager::getInstance().executeCommand(std::move(cmd));
+        return true;
+    }
+
+    // Cmd/Ctrl+T: Add Track (through undo system)
+    if (key == juce::KeyPress('t', juce::ModifierKeys::commandModifier, 0)) {
+        TrackId selectedTrack = SelectionManager::getInstance().getSelectedTrack();
+        auto cmd =
+            std::make_unique<CreateTrackCommand>(TrackType::Audio, juce::String(), selectedTrack);
+        UndoManager::getInstance().executeCommand(std::move(cmd));
+        return true;
+    }
+
+    // Delete or Backspace: Delete selected track(s) (through undo system)
+    if (key == juce::KeyPress::deleteKey || key == juce::KeyPress::backspaceKey) {
+        const auto& selectedTracks = SelectionManager::getInstance().getSelectedTracks();
+        if (!selectedTracks.empty()) {
+            if (selectedTracks.size() > 1) {
+                UndoManager::getInstance().beginCompoundOperation("Delete Tracks");
+            }
+            for (auto trackId : selectedTracks) {
+                auto cmd = std::make_unique<DeleteTrackCommand>(trackId);
+                UndoManager::getInstance().executeCommand(std::move(cmd));
+            }
+            if (selectedTracks.size() > 1) {
+                UndoManager::getInstance().endCompoundOperation();
+            }
+            SelectionManager::getInstance().clearSelection();
+            return true;
+        }
+        // Don't consume - let clips handle delete if no track action
+        return false;
+    }
+
+    // Cmd/Ctrl+D: Duplicate selected track(s) with content (through undo system)
+    if (key == juce::KeyPress('d', juce::ModifierKeys::commandModifier, 0)) {
+        const auto& selectedTracks = SelectionManager::getInstance().getSelectedTracks();
+        if (!selectedTracks.empty()) {
+            if (selectedTracks.size() > 1) {
+                UndoManager::getInstance().beginCompoundOperation("Duplicate Tracks");
+            }
+            for (auto trackId : selectedTracks) {
+                auto cmd = std::make_unique<DuplicateTrackCommand>(trackId, true);
+                UndoManager::getInstance().executeCommand(std::move(cmd));
+            }
+            if (selectedTracks.size() > 1) {
+                UndoManager::getInstance().endCompoundOperation();
+            }
+            return true;
+        }
+        // No track was duplicated, let the key press fall through to duplicate clips
+        return false;
+    }
+
+    // M: Toggle mute on selected track(s)
+    if (key == juce::KeyPress('m') || key == juce::KeyPress('M')) {
+        const auto& selectedTracks = SelectionManager::getInstance().getSelectedTracks();
+        if (selectedTracks.size() > 1) {
+            // Multi-track: toggle mute on all selected tracks
+            UndoManager::getInstance().beginCompoundOperation("Toggle Mute");
+            for (auto trackId : selectedTracks) {
+                auto* trackInfo = TrackManager::getInstance().getTrack(trackId);
+                if (trackInfo) {
+                    UndoManager::getInstance().executeCommand(
+                        std::make_unique<SetTrackMuteCommand>(trackId, !trackInfo->muted));
+                }
+            }
+            UndoManager::getInstance().endCompoundOperation();
+        } else if (mixerView && !mixerView->isSelectedMaster()) {
+            int selectedIndex = mixerView->getSelectedChannel();
+            if (selectedIndex >= 0) {
+                const auto& tracks = TrackManager::getInstance().getTracks();
+                if (selectedIndex < static_cast<int>(tracks.size())) {
+                    const auto& track = tracks[selectedIndex];
+                    UndoManager::getInstance().executeCommand(
+                        std::make_unique<SetTrackMuteCommand>(track.id, !track.muted));
+                }
+            }
+        }
+        return true;
+    }
+
+    // Shift+S: Toggle solo on selected track(s)
+    if ((key == juce::KeyPress('s') || key == juce::KeyPress('S')) &&
+        key.getModifiers().isShiftDown() && !key.getModifiers().isCommandDown()) {
+        const auto& selectedTracks = SelectionManager::getInstance().getSelectedTracks();
+        if (selectedTracks.size() > 1) {
+            // Multi-track: toggle solo on all selected tracks
+            UndoManager::getInstance().beginCompoundOperation("Toggle Solo");
+            for (auto trackId : selectedTracks) {
+                auto* trackInfo = TrackManager::getInstance().getTrack(trackId);
+                if (trackInfo) {
+                    UndoManager::getInstance().executeCommand(
+                        std::make_unique<SetTrackSoloCommand>(trackId, !trackInfo->soloed));
+                }
+            }
+            UndoManager::getInstance().endCompoundOperation();
+        } else if (mixerView && !mixerView->isSelectedMaster()) {
+            int selectedIndex = mixerView->getSelectedChannel();
+            if (selectedIndex >= 0) {
+                const auto& tracks = TrackManager::getInstance().getTracks();
+                if (selectedIndex < static_cast<int>(tracks.size())) {
+                    const auto& track = tracks[selectedIndex];
+                    UndoManager::getInstance().executeCommand(
+                        std::make_unique<SetTrackSoloCommand>(track.id, !track.soloed));
+                }
+            }
+        }
+        return true;
+    }
+
+    return false;
+}
+
+}  // namespace magda
