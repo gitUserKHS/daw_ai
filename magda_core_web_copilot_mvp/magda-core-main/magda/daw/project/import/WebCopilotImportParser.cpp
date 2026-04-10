@@ -448,8 +448,11 @@ bool appendPropsInstruction(const juce::var& propsVar, const TrackRef& target,
 
     SetOp setOp;
     setOp.target = target;
-    for (const auto& key : propsObj->getProperties().getAllKeys())
-        setOp.props.set(key.toString(), propsObj->getProperty(key).toString());
+    const auto& props = propsObj->getProperties();
+    for (int i = 0; i < props.size(); ++i) {
+        const auto key = props.getName(i);
+        setOp.props.set(key.toString(), props.getValueAt(i).toString());
+    }
 
     if (setOp.props.size() == 0)
         return false;

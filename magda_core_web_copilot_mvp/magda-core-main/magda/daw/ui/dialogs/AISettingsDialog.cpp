@@ -373,8 +373,7 @@ class AISettingsDialog::CloudPage : public juce::Component {
         ownedLabels_.push_back(std::move(statusLabel));
 
         // Remove button
-        auto removeBtn =
-            std::make_unique<juce::TextButton>(juce::String::charToString(0x2715));  // ✕
+        auto removeBtn = std::make_unique<juce::TextButton>("x");
         auto pid = providerId;
         removeBtn->onClick = [this, pid]() { removeProvider(pid); };
         listContainer_.addAndMakeVisible(*removeBtn);

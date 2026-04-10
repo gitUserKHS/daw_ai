@@ -1351,8 +1351,8 @@ void MixerView::rebuildChannelStrips() {
             bool isCollapsed = track.isCollapsedIn(currentViewMode_);
             TrackId trackId = track.id;
             strip->expandToggle_ = std::make_unique<juce::TextButton>(
-                isCollapsed ? juce::String::charToString(0x25B6)    // ▶
-                            : juce::String::charToString(0x25BC));  // ▼
+                isCollapsed ? ">" : "v");
+
             strip->expandToggle_->setConnectedEdges(
                 juce::Button::ConnectedOnLeft | juce::Button::ConnectedOnRight |
                 juce::Button::ConnectedOnTop | juce::Button::ConnectedOnBottom);

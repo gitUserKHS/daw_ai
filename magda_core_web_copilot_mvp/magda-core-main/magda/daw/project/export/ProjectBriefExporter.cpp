@@ -475,7 +475,7 @@ void fillTracksArray(juce::DynamicObject& root, const ExportOptions& options, bo
 
     for (const auto& track : filteredTracks) {
         auto trackClips = filterClipsForTrack(allClips, track.id, selection, shouldFilter);
-        auto summary = ProjectSummaryAnalyzer::summarizeTrack(track, trackClips, projectInfo.tempo,
+        auto summary = ProjectSummaryAnalyzer::summarizeTrack(track, trackClips, projectInfo,
                                                               options.includeClipDetails);
         summary.selected = selection.trackIds.count(track.id) > 0;
         trackArray.add(buildTrackObject(summary));

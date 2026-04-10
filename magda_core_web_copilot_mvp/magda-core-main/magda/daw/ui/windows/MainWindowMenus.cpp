@@ -20,6 +20,7 @@
 #include "core/TrackPropertyCommands.hpp"
 #include "core/UndoManager.hpp"
 #include "engine/TracktionEngineWrapper.hpp"
+#include "project/export/ProjectBriefExporter.hpp"
 #include "project/ProjectManager.hpp"
 
 namespace magda {
@@ -418,20 +419,15 @@ void MainWindow::setupMenuCallbacks() {
     };
 
     callbacks.onCopyMusicBrief = [this]() {
-        if (mainComponent)
-            mainComponent->getCommandManager().invokeDirectly(CommandIDs::copyMusicBrief, false);
+        juce::SystemClipboard::copyTextToClipboard(ProjectBriefExporter::exportMusicBrief());
     };
 
     callbacks.onCopyAnalysisBrief = [this]() {
-        if (mainComponent)
-            mainComponent->getCommandManager().invokeDirectly(CommandIDs::copyAnalysisBrief,
-                                                              false);
+        juce::SystemClipboard::copyTextToClipboard(ProjectBriefExporter::exportAnalysisBrief());
     };
 
     callbacks.onCopySelectionBrief = [this]() {
-        if (mainComponent)
-            mainComponent->getCommandManager().invokeDirectly(CommandIDs::copySelectionBrief,
-                                                              false);
+        juce::SystemClipboard::copyTextToClipboard(ProjectBriefExporter::exportSelectionBrief());
     };
 
     callbacks.onQuit = [this]() { closeButtonPressed(); };

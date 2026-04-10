@@ -1,5 +1,7 @@
 # Manual QA Checklist
 
+User guide (Korean): `docs/USER_MANUAL_KO.md`
+
 ## Web Copilot panel
 
 ### Clipboard safety

@@ -256,10 +256,9 @@ set(DAW_CORE_SOURCES
     project/serialization/ClipSerializer.cpp
     project/serialization/AutomationModSerializer.cpp
     project/ProjectManager.cpp
-    project/export/ProjectSummaryAnalyzer.cpp
+    project/export/ProjectSummaryAnalyzerCompat.cpp
     project/export/ProjectBriefExporter.cpp
     project/export/PromptTemplateGenerator.cpp
-    project/export/StepPatternWebBridge.cpp
     project/export/MidiClipWebBridge.cpp
     project/export/DrumPatternWebBridge.cpp
     project/import/WebCopilotImportParser.cpp
@@ -536,7 +535,6 @@ set(DAW_HEADERS
     project/export/ProjectSummaryAnalyzer.hpp
     project/export/ProjectBriefExporter.hpp
     project/export/PromptTemplateGenerator.hpp
-    project/export/StepPatternWebBridge.hpp
     project/export/MidiClipWebBridge.hpp
     project/export/DrumPatternWebBridge.hpp
     project/import/WebCopilotImportParser.hpp

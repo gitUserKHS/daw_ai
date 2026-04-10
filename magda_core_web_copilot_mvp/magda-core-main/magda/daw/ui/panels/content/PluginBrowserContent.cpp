@@ -84,7 +84,7 @@ class PluginBrowserContent::PluginTreeItem : public juce::TreeViewItem {
         if (plugin_.isFavorite) {
             g.setColour(juce::Colours::gold);
             g.setFont(FontManager::getInstance().getUIFont(10.0f));
-            g.drawText(juce::String::fromUTF8("★"), bounds.removeFromLeft(16),
+            g.drawText("*", bounds.removeFromLeft(16),
                        juce::Justification::centred);
         } else {
             bounds.removeFromLeft(16);
@@ -199,7 +199,7 @@ class PluginBrowserContent::CategoryTreeItem : public juce::TreeViewItem {
         g.setColour(DarkTheme::getColour(DarkTheme::TEXT_SECONDARY));
         g.setFont(FontManager::getInstance().getUIFont(12.0f));
         juce::String folderIcon =
-            isOpen() ? juce::String::fromUTF8("▼ ") : juce::String::fromUTF8("▶ ");
+            isOpen() ? "v " : "> ";
         g.drawText(folderIcon, bounds.removeFromLeft(20), juce::Justification::centred);
 
         // Category icon if provided

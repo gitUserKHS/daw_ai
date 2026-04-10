@@ -36,8 +36,7 @@ class ChainTreeItemBase : public juce::TreeViewItem {
         if (mightContainSubItems()) {
             g.setColour(DarkTheme::getColour(DarkTheme::TEXT_SECONDARY));
             g.setFont(FontManager::getInstance().getUIFont(12.0f));
-            juce::String indicator =
-                isOpen() ? juce::String::fromUTF8("▼ ") : juce::String::fromUTF8("▶ ");
+            juce::String indicator = isOpen() ? "v " : "> ";
             g.drawText(indicator, bounds.removeFromLeft(16), juce::Justification::centred);
         } else {
             bounds.removeFromLeft(16);  // Indent leaf nodes
@@ -121,7 +120,7 @@ class ChainTreeItemBase : public juce::TreeViewItem {
 class TrackTreeItem : public ChainTreeItemBase {
   public:
     explicit TrackTreeItem(const juce::String& trackName, TrackId trackId)
-        : ChainTreeItemBase(trackName, juce::String::fromUTF8("🎚️")), trackId_(trackId) {}
+        : ChainTreeItemBase(trackName, "[T]"), trackId_(trackId) {}
 
     bool mightContainSubItems() override {
         return true;
@@ -154,10 +153,7 @@ class TrackTreeItem : public ChainTreeItemBase {
 class DeviceTreeItem : public ChainTreeItemBase {
   public:
     DeviceTreeItem(const DeviceInfo& device, const ChainNodePath& path)
-        : ChainTreeItemBase(device.name,
-                            device.isInstrument ? juce::String::fromUTF8("🎹")
-                                                : juce::String::fromUTF8("🎛️"),
-                            path) {
+        : ChainTreeItemBase(device.name, device.isInstrument ? "[I]" : "[D]", path) {
         setSecondaryText(device.manufacturer);
     }
 
@@ -172,7 +168,7 @@ class DeviceTreeItem : public ChainTreeItemBase {
 class RackTreeItem : public ChainTreeItemBase {
   public:
     RackTreeItem(const juce::String& rackName, const ChainNodePath& path)
-        : ChainTreeItemBase(rackName, juce::String::fromUTF8("🗂️"), path) {}
+        : ChainTreeItemBase(rackName, "[R]", path) {}
 
     bool mightContainSubItems() override {
         return true;
@@ -190,7 +186,7 @@ class RackTreeItem : public ChainTreeItemBase {
 class ChainTreeItem : public ChainTreeItemBase {
   public:
     ChainTreeItem(const juce::String& chainName, const ChainNodePath& path)
-        : ChainTreeItemBase(chainName, juce::String::fromUTF8("🔗"), path) {}
+        : ChainTreeItemBase(chainName, "[C]", path) {}
 
     bool mightContainSubItems() override {
         return true;

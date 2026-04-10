@@ -1462,9 +1462,9 @@ void SessionView::rebuildTracks() {
         juce::String headerText = track->name;
         if (track->isGroup()) {
             bool collapsed = track->isCollapsedIn(currentViewMode_);
-            headerText = (collapsed ? juce::String(juce::CharPointer_UTF8("\xe2\x96\xb6 "))   // ▶
-                                    : juce::String(juce::CharPointer_UTF8("\xe2\x96\xbc ")))  // ▼
-                         + track->name;
+            headerText = (collapsed ? juce::String("> ") : juce::String("v ")) + track->name;
+
+
         }
         header->setColour(juce::TextButton::buttonColourId, track->colour.withAlpha(0.5f));
 
@@ -1583,7 +1583,7 @@ void SessionView::rebuildTracks() {
     // Create per-track stop buttons
     for (int i = 0; i < numTracks; ++i) {
         auto stopBtn = std::make_unique<juce::TextButton>();
-        stopBtn->setButtonText(juce::String(juce::CharPointer_UTF8("\xe2\x96\xa0")));  // ■
+        stopBtn->setButtonText("[]");
         stopBtn->setColour(juce::TextButton::buttonColourId,
                            DarkTheme::getColour(DarkTheme::SURFACE));
         stopBtn->setColour(juce::TextButton::textColourOffId,
@@ -1903,7 +1903,7 @@ void SessionView::setupSceneButtons() {
 
     for (int i = 0; i < numScenes_; ++i) {
         auto btn = std::make_unique<juce::TextButton>();
-        btn->setButtonText(juce::String(juce::CharPointer_UTF8("\xe2\x96\xb6")));  // ▶
+        btn->setButtonText(">");
         btn->setColour(juce::TextButton::buttonColourId,
                        DarkTheme::getColour(DarkTheme::BUTTON_NORMAL));
         btn->setColour(juce::TextButton::textColourOffId,
@@ -1916,7 +1916,7 @@ void SessionView::setupSceneButtons() {
 
     // Stop all button (pinned in stop button row, not in scene container)
     stopAllButton = std::make_unique<juce::TextButton>();
-    stopAllButton->setButtonText(juce::String(juce::CharPointer_UTF8("\xe2\x96\xa0")));  // ■
+    stopAllButton->setButtonText("[]");
     stopAllButton->setColour(juce::TextButton::buttonColourId,
                              DarkTheme::getColour(DarkTheme::STATUS_ERROR));
     stopAllButton->setColour(juce::TextButton::textColourOffId,
@@ -1928,12 +1928,12 @@ void SessionView::setupSceneButtons() {
 
 void SessionView::addScene() {
     numScenes_++;
-    gridContent->setNumScenes(numScenes_);
+
 
     // Add a new scene button
     int sceneIndex = numScenes_ - 1;
     auto btn = std::make_unique<juce::TextButton>();
-    btn->setButtonText(juce::String(juce::CharPointer_UTF8("\xe2\x96\xb6")));  // ▶
+    btn->setButtonText(">");
     btn->setColour(juce::TextButton::buttonColourId,
                    DarkTheme::getColour(DarkTheme::BUTTON_NORMAL));
     btn->setColour(juce::TextButton::textColourOffId,

@@ -10,12 +10,30 @@
 
 namespace magda {
 
-struct ArrangementWindowSummary {
-    int startBar = 1;
-    int endBar = 8;
-    juce::String density;
-    juce::StringArray activeTrackNames;
-    juce::StringArray activeRoles;
+struct ClipSummary {
+    juce::String name;
+    juce::String kind;
+    juce::String view;
+    double startBar = 1.0;
+    double lengthBars = 0.0;
+    int noteCount = 0;
+    int chordCount = 0;
+    juce::String summary;
+    juce::StringArray chords;
+};
+
+struct TrackSummary {
+    juce::String name;
+    juce::String role;
+    juce::String type;
+    bool selected = false;
+    juce::String summary;
+    int clipCount = 0;
+    int midiClipCount = 0;
+    int audioClipCount = 0;
+    int noteCount = 0;
+    juce::StringArray chords;
+    std::vector<ClipSummary> clips;
 };
 
 /**
@@ -27,33 +45,28 @@ class ProjectSummaryAnalyzer {
   public:
     static juce::String inferTrackRole(const TrackInfo& track);
 
-    static juce::String summariseTrack(const TrackInfo& track,
-                                       const std::vector<const ClipInfo*>& clips,
-                                       const ProjectInfo& project);
-
     static juce::StringArray collectChordNames(const std::vector<const ClipInfo*>& clips,
                                                int maxItems = 8);
 
     static juce::String describeMidiClip(const ClipInfo& clip, const ProjectInfo& project);
     static juce::String describeAudioClip(const ClipInfo& clip, const ProjectInfo& project);
 
-    static std::vector<ArrangementWindowSummary> estimateArrangementWindows(
-        const std::vector<TrackInfo>& tracks, const std::vector<ClipInfo>& clips,
-        const ProjectInfo& project, int barsPerWindow = 8);
+    static TrackSummary summarizeTrack(const TrackInfo& track, const std::vector<ClipInfo>& clips,
+                                       const ProjectInfo& project, bool includeClipDetails);
 
-    static juce::StringArray findPotentialGaps(const std::vector<ArrangementWindowSummary>& windows,
-                                               int maxItems = 6);
+    static juce::String summarizeArrangement(const std::vector<TrackSummary>& tracks,
+                                             double totalBars);
 
-    static juce::String describeKey(const ProjectInfo& project);
-
-    static juce::String midiNoteRangeSummary(const ClipInfo& clip);
-
-    static double beatsPerBar(const ProjectInfo& project);
-    static double toBarNumber(double beats, const ProjectInfo& project);
+    static juce::StringArray suggestIssues(const std::vector<TrackSummary>& tracks,
+                                           double totalBars);
 
   private:
     static juce::String densityLabelForClip(const ClipInfo& clip);
     static juce::String noteNameFromMidi(int midiNote);
+    static juce::String clipDisplayName(const ClipInfo& clip);
+    static juce::String clipViewName(const ClipInfo& clip);
+    static double beatsPerBar(const ProjectInfo& project);
+    static double toBarNumber(double beats, const ProjectInfo& project);
 };
 
 }  // namespace magda

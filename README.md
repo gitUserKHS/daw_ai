@@ -1,5 +1,9 @@
 # daw_ai
 
+## Documentation
+
+- Korean user manual: `docs/USER_MANUAL_KO.md`
+
 개인용으로 키우는 **AI 협업형 DAW 프로젝트**야.
 기본 베이스는 MAGDA fork 스냅샷이고, 목표는 **FL Studio처럼 빠르게 아이디어를 찍고 배치하면서도 ChatGPT 웹과 협업할 수 있는 작곡 워크벤치**를 만드는 거야.
 
