@@ -42,7 +42,11 @@ set(TEST_SOURCES
     test_scale_detection.cpp
     test_step_clock.cpp
     test_mono_note_processor.cpp
+    test_compact_parser_keyword_syntax.cpp
     test_web_copilot_import_parser.cpp
+    test_step_pattern_web_bridge.cpp
+    test_midi_clip_web_bridge.cpp
+    test_drum_pattern_web_bridge.cpp
 )
 
 # Create test executable

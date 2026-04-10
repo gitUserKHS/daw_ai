@@ -250,16 +250,19 @@ set(DAW_CORE_SOURCES
     audio/MidiDevicePlugin.cpp
     audio/StepClock.cpp
     audio/StepSequencerPlugin.cpp
-    # Project serialization / export / import
+    # Project serialization
     project/serialization/ProjectSerializer.cpp
     project/serialization/TrackSerializer.cpp
     project/serialization/ClipSerializer.cpp
     project/serialization/AutomationModSerializer.cpp
+    project/ProjectManager.cpp
     project/export/ProjectSummaryAnalyzer.cpp
     project/export/ProjectBriefExporter.cpp
     project/export/PromptTemplateGenerator.cpp
+    project/export/StepPatternWebBridge.cpp
+    project/export/MidiClipWebBridge.cpp
+    project/export/DrumPatternWebBridge.cpp
     project/import/WebCopilotImportParser.cpp
-    project/ProjectManager.cpp
     # Preset management
     core/PresetManager.cpp
     # Music theory (chord detection, suggestion, scales)
@@ -530,6 +533,13 @@ set(DAW_HEADERS
     ui/panels/content/inspector/DeviceInspector.hpp
     ui/panels/content/inspector/InspectorFactory.hpp
     ui/panels/content/inspector/InspectorContainer.hpp
+    project/export/ProjectSummaryAnalyzer.hpp
+    project/export/ProjectBriefExporter.hpp
+    project/export/PromptTemplateGenerator.hpp
+    project/export/StepPatternWebBridge.hpp
+    project/export/MidiClipWebBridge.hpp
+    project/export/DrumPatternWebBridge.hpp
+    project/import/WebCopilotImportParser.hpp
     ui/panels/content/AIChatConsoleContent.hpp
     ui/panels/content/WebCopilotPanelContent.hpp
     ui/panels/content/ScriptingConsoleContent.hpp
@@ -662,14 +672,10 @@ set(DAW_HEADERS
     core/AutomationTypes.hpp
     core/AutomationInfo.hpp
     core/AutomationManager.hpp
-    # Project serialization / export / import
+    # Project serialization
     project/ProjectInfo.hpp
     project/ProjectSerializer.hpp
     project/ProjectManager.hpp
-    project/export/ProjectSummaryAnalyzer.hpp
-    project/export/ProjectBriefExporter.hpp
-    project/export/PromptTemplateGenerator.hpp
-    project/import/WebCopilotImportParser.hpp
     # Preset management
     core/PresetManager.hpp
     # Components - Common Curve Editor

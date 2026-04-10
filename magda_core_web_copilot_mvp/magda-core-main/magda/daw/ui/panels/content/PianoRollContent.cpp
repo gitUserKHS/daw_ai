@@ -13,6 +13,7 @@
 #include "core/SelectionManager.hpp"
 #include "core/TrackManager.hpp"
 #include "core/UndoManager.hpp"
+#include "project/export/MidiClipWebBridge.hpp"
 #include "music/ChordEngine.hpp"
 #include "ui/components/common/SvgButton.hpp"
 #include "ui/components/common/TimeBendPopup.hpp"
@@ -61,6 +62,40 @@ PianoRollContent::PianoRollContent() {
         velocityToggle_->setActive(velocityDrawerOpen_);
     };
     addAndMakeVisible(velocityToggle_.get());
+
+    webLabel_.setText("WEB", juce::dontSendNotification);
+    webLabel_.setFont(FontManager::getInstance().getUIFont(12.0f).boldened());
+    webLabel_.setColour(juce::Label::textColourId, DarkTheme::getTextColour());
+    addAndMakeVisible(webLabel_);
+
+    webStatusLabel_.setText("Ready for web clip workflow", juce::dontSendNotification);
+    webStatusLabel_.setJustificationType(juce::Justification::centredRight);
+    webStatusLabel_.setFont(FontManager::getInstance().getUIFont(11.0f));
+    webStatusLabel_.setColour(juce::Label::textColourId, DarkTheme::getSecondaryTextColour());
+    addAndMakeVisible(webStatusLabel_);
+
+    for (const auto& name : magda::MidiClipWebBridge::getPromptTemplateNames())
+        webPromptTypeBox_.addItem(name, webPromptTypeBox_.getNumItems() + 1);
+    webPromptTypeBox_.setSelectedId(1, juce::dontSendNotification);
+    addAndMakeVisible(webPromptTypeBox_);
+
+    webGoalEditor_.setMultiLine(false);
+    webGoalEditor_.setReturnKeyStartsNewLine(false);
+    webGoalEditor_.setTextToShowWhenEmpty("Optional goal (hook, counter, bass rewrite...)",
+                                          DarkTheme::getSecondaryTextColour());
+    webGoalEditor_.setFont(FontManager::getInstance().getUIFont(11.5f));
+    webGoalEditor_.setColour(juce::TextEditor::backgroundColourId,
+                             DarkTheme::getPanelBackgroundColour().darker(0.06f));
+    webGoalEditor_.setColour(juce::TextEditor::textColourId, DarkTheme::getTextColour());
+    webGoalEditor_.setColour(juce::TextEditor::outlineColourId, DarkTheme::getBorderColour());
+    addAndMakeVisible(webGoalEditor_);
+
+    webCopyBriefButton_.onClick = [this]() { copyWebClipBrief(); };
+    webCopyPromptButton_.onClick = [this]() { copyWebClipPrompt(); };
+    webPastePatternButton_.onClick = [this]() { pasteWebClip(); };
+    addAndMakeVisible(webCopyBriefButton_);
+    addAndMakeVisible(webCopyPromptButton_);
+    addAndMakeVisible(webPastePatternButton_);
 
     // Create keyboard component
     keyboard_ = std::make_unique<magda::PianoRollKeyboard>();
@@ -565,7 +600,7 @@ void PianoRollContent::paint(juce::Graphics& g) {
 
 void PianoRollContent::paintOverChildren(juce::Graphics& g) {
     // Extend the ruler's tick-area border line through the sidebar/keyboard corner
-    int rulerTop = showChordRow_ ? CHORD_ROW_HEIGHT : 0;
+    int rulerTop = (showChordRow_ ? CHORD_ROW_HEIGHT : 0) + WEB_BAR_HEIGHT;
     int tickLineY = rulerTop + RULER_HEIGHT - LayoutConfig::getInstance().rulerMajorTickHeight;
     g.setColour(DarkTheme::getColour(DarkTheme::BORDER));
     g.fillRect(SIDEBAR_WIDTH, tickLineY, KEYBOARD_WIDTH, 1);
@@ -598,6 +633,25 @@ void PianoRollContent::resized() {
     } else {
         chordDetectBtn_->setVisible(false);
     }
+
+    auto webArea = bounds.removeFromTop(WEB_BAR_HEIGHT);
+    webArea.removeFromLeft(KEYBOARD_WIDTH);
+    auto webStatusArea = webArea.removeFromRight(180);
+    auto pasteArea = webArea.removeFromRight(84);
+    auto promptArea = webArea.removeFromRight(94);
+    auto briefArea = webArea.removeFromRight(86);
+    auto goalArea = webArea.removeFromRight(250);
+    auto comboArea = webArea.removeFromRight(170);
+    auto labelArea = webArea;
+    labelArea.removeFromLeft(6);
+
+    webLabel_.setBounds(labelArea.removeFromLeft(34));
+    webPromptTypeBox_.setBounds(comboArea.reduced(2, 3));
+    webGoalEditor_.setBounds(goalArea.reduced(2, 3));
+    webCopyBriefButton_.setBounds(briefArea.reduced(2, 3));
+    webCopyPromptButton_.setBounds(promptArea.reduced(2, 3));
+    webPastePatternButton_.setBounds(pasteArea.reduced(2, 3));
+    webStatusLabel_.setBounds(webStatusArea.reduced(4, 3));
 
     // MIDI drawer at bottom (if open)
     if (velocityDrawerOpen_) {
@@ -646,6 +700,80 @@ void PianoRollContent::resized() {
     }
 }
 
+void PianoRollContent::copyWebClipBrief() {
+    const auto* clip = editingClipId_ != magda::INVALID_CLIP_ID
+                           ? magda::ClipManager::getInstance().getClip(editingClipId_)
+                           : nullptr;
+    if (!clip || clip->type != magda::ClipType::MIDI) {
+        setWebStatus("No MIDI clip is selected.", juce::Colours::salmon);
+        return;
+    }
+
+    const auto brief = magda::MidiClipWebBridge::exportClipBrief(*clip, webGoalEditor_.getText().trim());
+    juce::SystemClipboard::copyTextToClipboard(brief);
+    setWebStatus("Clip brief copied to clipboard.", DarkTheme::getAccentColour());
+}
+
+void PianoRollContent::copyWebClipPrompt() {
+    const auto* clip = editingClipId_ != magda::INVALID_CLIP_ID
+                           ? magda::ClipManager::getInstance().getClip(editingClipId_)
+                           : nullptr;
+    if (!clip || clip->type != magda::ClipType::MIDI) {
+        setWebStatus("No MIDI clip is selected.", juce::Colours::salmon);
+        return;
+    }
+
+    const auto templateName = webPromptTypeBox_.getText().isNotEmpty() ? webPromptTypeBox_.getText()
+                                                                        : juce::String("Melody Variation");
+    const auto prompt = magda::MidiClipWebBridge::createPrompt(templateName, *clip, webGoalEditor_.getText().trim());
+    juce::SystemClipboard::copyTextToClipboard(prompt);
+    setWebStatus("Prompt copied: " + templateName, DarkTheme::getAccentColour());
+}
+
+void PianoRollContent::pasteWebClip() {
+    auto* clip = editingClipId_ != magda::INVALID_CLIP_ID
+                     ? magda::ClipManager::getInstance().getClip(editingClipId_)
+                     : nullptr;
+    if (!clip || clip->type != magda::ClipType::MIDI) {
+        setWebStatus("No MIDI clip is selected.", juce::Colours::salmon);
+        return;
+    }
+
+    const auto clipboard = juce::SystemClipboard::getTextFromClipboard().trim();
+    if (clipboard.isEmpty()) {
+        setWebStatus("Clipboard is empty.", juce::Colours::salmon);
+        return;
+    }
+
+    auto parsed = magda::MidiClipWebBridge::parseClipResponse(clipboard);
+    if (!parsed.success) {
+        setWebStatus(parsed.error.isNotEmpty() ? parsed.error : juce::String("Could not parse web clip."),
+                     juce::Colours::salmon);
+        return;
+    }
+
+    auto& clipManager = magda::ClipManager::getInstance();
+    if (parsed.replaceExisting) {
+        clipManager.clearMidiNotes(clip->id);
+        clipManager.clearChordAnnotations(clip->id);
+    }
+
+    for (const auto& note : parsed.notes)
+        clipManager.addMidiNote(clip->id, note);
+    for (const auto& chord : parsed.chordAnnotations)
+        clipManager.addChordAnnotation(clip->id, chord);
+
+    juce::String status = parsed.description.isNotEmpty() ? parsed.description : juce::String("Web clip imported");
+    if (!parsed.warnings.isEmpty())
+        status << " (" << parsed.warnings.joinIntoString(" / ") << ")";
+    setWebStatus(status, DarkTheme::getAccentColour());
+}
+
+void PianoRollContent::setWebStatus(const juce::String& text, juce::Colour colour) {
+    webStatusLabel_.setText(text, juce::dontSendNotification);
+    webStatusLabel_.setColour(juce::Label::textColourId, colour);
+}
+
 // ============================================================================
 // Mouse
 // ============================================================================
@@ -669,7 +797,7 @@ void PianoRollContent::mouseWheelMove(const juce::MouseEvent& e,
     }
 
     // Check if mouse is over the time ruler area
-    int rulerTop = showChordRow_ ? CHORD_ROW_HEIGHT : 0;
+    int rulerTop = (showChordRow_ ? CHORD_ROW_HEIGHT : 0) + WEB_BAR_HEIGHT;
     if (e.y >= rulerTop && e.y < headerHeight && e.x >= leftPanelWidth) {
         // Forward to time ruler for horizontal scrolling
         if (timeRuler_->onScrollRequested) {

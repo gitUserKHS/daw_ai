@@ -15,6 +15,7 @@
 #include "core/SelectionManager.hpp"
 #include "core/TrackManager.hpp"
 #include "core/UndoManager.hpp"
+#include "project/export/DrumPatternWebBridge.hpp"
 #include "ui/components/common/SvgButton.hpp"
 #include "ui/components/common/TimeBendPopup.hpp"
 #include "ui/components/pianoroll/MidiDrawerComponent.hpp"
@@ -1410,6 +1411,40 @@ DrumGridClipContent::DrumGridClipContent() {
     };
     addAndMakeVisible(controlsToggle_.get());
 
+    webLabel_.setText("WEB", juce::dontSendNotification);
+    webLabel_.setFont(FontManager::getInstance().getUIFont(12.0f).boldened());
+    webLabel_.setColour(juce::Label::textColourId, DarkTheme::getTextColour());
+    addAndMakeVisible(webLabel_);
+
+    webStatusLabel_.setText("Ready for web drum workflow", juce::dontSendNotification);
+    webStatusLabel_.setJustificationType(juce::Justification::centredRight);
+    webStatusLabel_.setFont(FontManager::getInstance().getUIFont(11.0f));
+    webStatusLabel_.setColour(juce::Label::textColourId, DarkTheme::getSecondaryTextColour());
+    addAndMakeVisible(webStatusLabel_);
+
+    for (const auto& name : magda::DrumPatternWebBridge::getPromptTemplateNames())
+        webPromptTypeBox_.addItem(name, webPromptTypeBox_.getNumItems() + 1);
+    webPromptTypeBox_.setSelectedId(1, juce::dontSendNotification);
+    addAndMakeVisible(webPromptTypeBox_);
+
+    webGoalEditor_.setMultiLine(false);
+    webGoalEditor_.setReturnKeyStartsNewLine(false);
+    webGoalEditor_.setTextToShowWhenEmpty("Optional goal (beat, fill, hats, sparse...)",
+                                          DarkTheme::getSecondaryTextColour());
+    webGoalEditor_.setFont(FontManager::getInstance().getUIFont(11.5f));
+    webGoalEditor_.setColour(juce::TextEditor::backgroundColourId,
+                             DarkTheme::getPanelBackgroundColour().darker(0.06f));
+    webGoalEditor_.setColour(juce::TextEditor::textColourId, DarkTheme::getTextColour());
+    webGoalEditor_.setColour(juce::TextEditor::outlineColourId, DarkTheme::getBorderColour());
+    addAndMakeVisible(webGoalEditor_);
+
+    webCopyBriefButton_.onClick = [this]() { copyWebPatternBrief(); };
+    webCopyPromptButton_.onClick = [this]() { copyWebPatternPrompt(); };
+    webPastePatternButton_.onClick = [this]() { pasteWebPattern(); };
+    addAndMakeVisible(webCopyBriefButton_);
+    addAndMakeVisible(webCopyPromptButton_);
+    addAndMakeVisible(webPastePatternButton_);
+
     // Create row labels
     rowLabels_ = std::make_unique<DrumGridRowLabels>();
     rowLabels_->setRowHeight(ROW_HEIGHT);
@@ -1684,6 +1719,24 @@ void DrumGridClipContent::resized() {
             midiDrawer_->setVisible(false);
     }
 
+    auto webArea = bounds.removeFromTop(WEB_BAR_HEIGHT);
+    auto webStatusArea = webArea.removeFromRight(180);
+    auto pasteArea = webArea.removeFromRight(84);
+    auto promptArea = webArea.removeFromRight(94);
+    auto briefArea = webArea.removeFromRight(86);
+    auto goalArea = webArea.removeFromRight(250);
+    auto comboArea = webArea.removeFromRight(170);
+    auto labelArea = webArea;
+    labelArea.removeFromLeft(6);
+
+    webLabel_.setBounds(labelArea.removeFromLeft(34));
+    webPromptTypeBox_.setBounds(comboArea.reduced(2, 3));
+    webGoalEditor_.setBounds(goalArea.reduced(2, 3));
+    webCopyBriefButton_.setBounds(briefArea.reduced(2, 3));
+    webCopyPromptButton_.setBounds(promptArea.reduced(2, 3));
+    webPastePatternButton_.setBounds(pasteArea.reduced(2, 3));
+    webStatusLabel_.setBounds(webStatusArea.reduced(4, 3));
+
     // Time ruler at top
     auto headerArea = bounds.removeFromTop(RULER_HEIGHT);
     headerArea.removeFromLeft(LABEL_WIDTH);  // Align with grid
@@ -1701,6 +1754,76 @@ void DrumGridClipContent::resized() {
     updateVelocityLane();
 }
 
+void DrumGridClipContent::copyWebPatternBrief() {
+    const auto* clip = editingClipId_ != magda::INVALID_CLIP_ID
+                           ? magda::ClipManager::getInstance().getClip(editingClipId_)
+                           : nullptr;
+    if (!clip || clip->type != magda::ClipType::MIDI || !drumGrid_) {
+        setWebStatus("No Drum Grid MIDI clip is selected.", juce::Colours::salmon);
+        return;
+    }
+
+    const auto brief = magda::DrumPatternWebBridge::exportPatternBrief(*clip, drumGrid_, webGoalEditor_.getText().trim());
+    juce::SystemClipboard::copyTextToClipboard(brief);
+    setWebStatus("Drum brief copied to clipboard.", DarkTheme::getAccentColour());
+}
+
+void DrumGridClipContent::copyWebPatternPrompt() {
+    const auto* clip = editingClipId_ != magda::INVALID_CLIP_ID
+                           ? magda::ClipManager::getInstance().getClip(editingClipId_)
+                           : nullptr;
+    if (!clip || clip->type != magda::ClipType::MIDI || !drumGrid_) {
+        setWebStatus("No Drum Grid MIDI clip is selected.", juce::Colours::salmon);
+        return;
+    }
+
+    const auto templateName = webPromptTypeBox_.getText().isNotEmpty() ? webPromptTypeBox_.getText()
+                                                                        : juce::String("New Beat");
+    const auto prompt = magda::DrumPatternWebBridge::createPrompt(templateName, *clip, drumGrid_, webGoalEditor_.getText().trim());
+    juce::SystemClipboard::copyTextToClipboard(prompt);
+    setWebStatus("Prompt copied: " + templateName, DarkTheme::getAccentColour());
+}
+
+void DrumGridClipContent::pasteWebPattern() {
+    auto* clip = editingClipId_ != magda::INVALID_CLIP_ID
+                     ? magda::ClipManager::getInstance().getClip(editingClipId_)
+                     : nullptr;
+    if (!clip || clip->type != magda::ClipType::MIDI || !drumGrid_) {
+        setWebStatus("No Drum Grid MIDI clip is selected.", juce::Colours::salmon);
+        return;
+    }
+
+    const auto clipboard = juce::SystemClipboard::getTextFromClipboard().trim();
+    if (clipboard.isEmpty()) {
+        setWebStatus("Clipboard is empty.", juce::Colours::salmon);
+        return;
+    }
+
+    auto parsed = magda::DrumPatternWebBridge::parsePatternResponse(clipboard,
+                                                                     magda::DrumPatternWebBridge::buildPadDescriptors(drumGrid_));
+    if (!parsed.success) {
+        setWebStatus(parsed.error.isNotEmpty() ? parsed.error : juce::String("Could not parse web drum pattern."),
+                     juce::Colours::salmon);
+        return;
+    }
+
+    auto& clipManager = magda::ClipManager::getInstance();
+    if (parsed.replaceExisting)
+        clipManager.clearMidiNotes(clip->id);
+    for (const auto& note : parsed.notes)
+        clipManager.addMidiNote(clip->id, note);
+
+    juce::String status = parsed.description.isNotEmpty() ? parsed.description : juce::String("Web drum pattern imported");
+    if (!parsed.warnings.isEmpty())
+        status << " (" << parsed.warnings.joinIntoString(" / ") << ")";
+    setWebStatus(status, DarkTheme::getAccentColour());
+}
+
+void DrumGridClipContent::setWebStatus(const juce::String& text, juce::Colour colour) {
+    webStatusLabel_.setText(text, juce::dontSendNotification);
+    webStatusLabel_.setColour(juce::Label::textColourId, colour);
+}
+
 // ============================================================================
 // Mouse
 // ============================================================================
@@ -1716,7 +1839,8 @@ void DrumGridClipContent::mouseWheelMove(const juce::MouseEvent& e,
     }
 
     // Forward to time ruler area for horizontal scroll
-    if (e.y < RULER_HEIGHT && e.x >= SIDEBAR_WIDTH + LABEL_WIDTH) {
+    if (e.y >= WEB_BAR_HEIGHT && e.y < WEB_BAR_HEIGHT + RULER_HEIGHT &&
+        e.x >= SIDEBAR_WIDTH + LABEL_WIDTH) {
         if (timeRuler_->onScrollRequested) {
             float delta = (wheel.deltaX != 0.0f) ? wheel.deltaX : wheel.deltaY;
             int scrollAmount = static_cast<int>(-delta * 100.0f);

@@ -91,7 +91,8 @@ class PianoRollContent : public MidiEditorContent, public magda::SelectionManage
     static constexpr int KEYBOARD_WIDTH = 60;
     static constexpr int DEFAULT_NOTE_HEIGHT = 12;
     static constexpr int CHORD_ROW_HEIGHT = 24;
-    static constexpr int HEADER_HEIGHT = CHORD_ROW_HEIGHT + RULER_HEIGHT;
+    static constexpr int WEB_BAR_HEIGHT = 30;
+    static constexpr int HEADER_HEIGHT = CHORD_ROW_HEIGHT + WEB_BAR_HEIGHT + RULER_HEIGHT;
     static constexpr int MIN_NOTE = 0;    // C-2
     static constexpr int MAX_NOTE = 127;  // G9
 
@@ -116,6 +117,15 @@ class PianoRollContent : public MidiEditorContent, public magda::SelectionManage
     std::unique_ptr<magda::SvgButton> chordDetectBtn_;
     std::unique_ptr<magda::SvgButton> velocityToggle_;
 
+    // Web workflow strip
+    juce::Label webLabel_;
+    juce::Label webStatusLabel_;
+    juce::ComboBox webPromptTypeBox_;
+    juce::TextButton webCopyBriefButton_{"Copy Brief"};
+    juce::TextButton webCopyPromptButton_{"Copy Prompt"};
+    juce::TextButton webPastePatternButton_{"Paste Web"};
+    juce::TextEditor webGoalEditor_;
+
     // Grid component management
     void setupGridCallbacks();
     void drawSidebar(juce::Graphics& g, juce::Rectangle<int> area);
@@ -123,10 +133,14 @@ class PianoRollContent : public MidiEditorContent, public magda::SelectionManage
     void drawVelocityHeader(juce::Graphics& g, juce::Rectangle<int> area);
     void detectChordsFromNotes();
     void syncChordAnnotations(magda::ClipId clipId);
+    void copyWebClipBrief();
+    void copyWebClipPrompt();
+    void pasteWebClip();
+    void setWebStatus(const juce::String& text, juce::Colour colour);
 
     // Helper to get current header height based on chord row visibility
     int getHeaderHeight() const {
-        return showChordRow_ ? HEADER_HEIGHT : RULER_HEIGHT;
+        return (showChordRow_ ? CHORD_ROW_HEIGHT : 0) + WEB_BAR_HEIGHT + RULER_HEIGHT;
     }
 
     // Center the view on middle C (C4)

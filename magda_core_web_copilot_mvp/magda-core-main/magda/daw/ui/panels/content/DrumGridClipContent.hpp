@@ -85,6 +85,7 @@ class DrumGridClipContent : public MidiEditorContent, private juce::Timer {
     static constexpr int SIDEBAR_WIDTH = 32;
     static constexpr int LABEL_WIDTH = 120;
     static constexpr int ROW_HEIGHT = 24;
+    static constexpr int WEB_BAR_HEIGHT = 30;
 
     // Drum grid note range
     int baseNote_ = 0;
@@ -97,12 +98,25 @@ class DrumGridClipContent : public MidiEditorContent, private juce::Timer {
     std::unique_ptr<DrumGridRowLabels> rowLabels_;
     std::unique_ptr<magda::SvgButton> controlsToggle_;
 
+    // Web workflow strip
+    juce::Label webLabel_;
+    juce::Label webStatusLabel_;
+    juce::ComboBox webPromptTypeBox_;
+    juce::TextButton webCopyBriefButton_{"Copy Brief"};
+    juce::TextButton webCopyPromptButton_{"Copy Prompt"};
+    juce::TextButton webPastePatternButton_{"Paste Web"};
+    juce::TextEditor webGoalEditor_;
+
     void buildPadRows();
     void refreshPadRowNames();
     void findDrumGrid();
     void centerOnNotes();
     void drawSidebar(juce::Graphics& g, juce::Rectangle<int> area);
     juce::String resolvePadName(int padIndex) const;
+    void copyWebPatternBrief();
+    void copyWebPatternPrompt();
+    void pasteWebPattern();
+    void setWebStatus(const juce::String& text, juce::Colour colour);
     void timerCallback() override;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(DrumGridClipContent)

@@ -4,6 +4,9 @@ upstream_magda_core_clean/
 _completion_zip_extract/
 daw_ai_webcopilot_completion.patch
 daw_ai_webcopilot_completion_repo.zip
+_pattern_bridges_extract/
+daw_ai_fl_ai_pattern_bridges_final.patch
+daw_ai_fl_ai_pattern_bridges_repo.zip
 
 # Build artifacts
 **/cmake-build*/
