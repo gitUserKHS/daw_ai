@@ -2,39 +2,38 @@
 
 #include <juce_core/juce_core.h>
 
-#include "../ProjectInfo.hpp"
-
 namespace magda {
 
-enum class ProjectBriefScopeMode {
-    Auto,
+enum class ExportScopeMode {
     EntireProject,
-    SelectedTrack,
-    SelectedClip,
-    TimeRange
+    CurrentSelection,
+    SelectedTracks,
+    SelectedClips,
+    SelectedBars
 };
 
-struct ProjectBriefExportOptions {
-    ProjectBriefScopeMode scopeMode = ProjectBriefScopeMode::Auto;
+struct ExportOptions {
     juce::String goalHint;
-    bool preferSelectionContext = true;
-    int maxTracks = 24;
+    bool selectionOnly = false;
+    bool includeClipDetails = true;
+    ExportScopeMode scopeMode = ExportScopeMode::EntireProject;
 };
 
 /**
- * @brief Builds AI-friendly structured text briefs from the current project.
+ * @brief Converts current MAGDA project state into structured text for web LLM workflows.
  */
 class ProjectBriefExporter {
   public:
-    static juce::String exportMusicBrief(const ProjectBriefExportOptions& options = {});
-    static juce::String exportAnalysisBrief(const ProjectBriefExportOptions& options = {});
-    static juce::String exportSelectionBrief(const ProjectBriefExportOptions& options = {});
+    static juce::String exportMusicBrief(const ExportOptions& options = {});
+    static juce::String exportAnalysisBrief(const ExportOptions& options = {});
+    static juce::String exportSelectionBrief(const ExportOptions& options = {});
     static juce::String exportFullProjectJson();
 
   private:
-    static juce::String exportBriefInternal(const juce::String& formatId,
-                                            const ProjectBriefExportOptions& options,
-                                            bool analysisMode);
+    static juce::var buildMusicBriefVar(const ExportOptions& options, bool selectionOnly,
+                                        const juce::String& formatName);
+    static juce::var buildAnalysisBriefVar(const ExportOptions& options, bool selectionOnly,
+                                           const juce::String& formatName);
 };
 
 }  // namespace magda

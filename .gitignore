@@ -1,6 +1,9 @@
 # Temporary upstream comparison clones
 upstream_magda_core/
 upstream_magda_core_clean/
+_completion_zip_extract/
+daw_ai_webcopilot_completion.patch
+daw_ai_webcopilot_completion_repo.zip
 
 # Build artifacts
 **/cmake-build*/

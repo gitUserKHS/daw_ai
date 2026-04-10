@@ -417,6 +417,23 @@ void MainWindow::setupMenuCallbacks() {
             false, hasLoopRegion);
     };
 
+    callbacks.onCopyMusicBrief = [this]() {
+        if (mainComponent)
+            mainComponent->getCommandManager().invokeDirectly(CommandIDs::copyMusicBrief, false);
+    };
+
+    callbacks.onCopyAnalysisBrief = [this]() {
+        if (mainComponent)
+            mainComponent->getCommandManager().invokeDirectly(CommandIDs::copyAnalysisBrief,
+                                                              false);
+    };
+
+    callbacks.onCopySelectionBrief = [this]() {
+        if (mainComponent)
+            mainComponent->getCommandManager().invokeDirectly(CommandIDs::copySelectionBrief,
+                                                              false);
+    };
+
     callbacks.onQuit = [this]() { closeButtonPressed(); };
 
     // Edit menu callbacks

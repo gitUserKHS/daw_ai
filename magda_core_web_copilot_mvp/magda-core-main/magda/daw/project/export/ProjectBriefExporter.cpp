@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <set>
 #include <unordered_set>
 
 #include "ProjectSummaryAnalyzer.hpp"
@@ -16,341 +15,550 @@
 namespace magda {
 namespace {
 
-struct ScopeContext {
-    ProjectBriefScopeMode mode = ProjectBriefScopeMode::EntireProject;
-    juce::String modeName = "project";
-    juce::String selectedTrackName;
-    juce::String selectedClipName;
-    std::vector<TrackId> trackIds;
+constexpr double kBeatsPerBar = 4.0;
+
+struct SelectionSnapshot {
+    juce::String mode = "entire_project";
+    juce::String requestedMode = "entire_project";
+    juce::String appliedMode = "entire_project";
+    juce::String warning;
+    juce::StringArray selectedTrackNames;
+    juce::StringArray selectedClipNames;
+    std::unordered_set<TrackId> trackIds;
     std::unordered_set<ClipId> clipIds;
-    double startBeats = 0.0;
-    double endBeats = 0.0;
-    bool hasBarRange = false;
+    bool hasBars = false;
+    double startBar = 1.0;
+    double endBar = 1.0;
+    double startTime = 0.0;
+    double endTime = 0.0;
 };
 
-juce::String modeName(ProjectBriefScopeMode mode) {
-    switch (mode) {
-        case ProjectBriefScopeMode::Auto:
-            return "auto";
-        case ProjectBriefScopeMode::EntireProject:
-            return "project";
-        case ProjectBriefScopeMode::SelectedTrack:
-            return "track-selection";
-        case ProjectBriefScopeMode::SelectedClip:
-            return "clip-selection";
-        case ProjectBriefScopeMode::TimeRange:
-            return "time-range";
+juce::StringArray kNames = {"C",  "C#", "D",  "D#", "E",  "F",
+                            "F#", "G",  "G#", "A",  "A#", "B"};
+
+juce::String trimFloat(double value, int decimals = 2) {
+    juce::String s(value, decimals);
+    while (s.containsChar('.') && (s.endsWithChar('0') || s.endsWithChar('.'))) {
+        if (s.endsWithChar('.')) {
+            s = s.dropLastCharacters(1);
+            break;
+        }
+        s = s.dropLastCharacters(1);
     }
-    return "project";
+    return s;
 }
 
-juce::String clipTypeName(const ClipInfo& clip) {
-    return juce::String(getClipTypeName(clip.type));
-}
-
-juce::Array<juce::var> toVarArray(const juce::StringArray& values) {
+juce::var makeStringArrayVar(const juce::StringArray& strings) {
     juce::Array<juce::var> arr;
-    for (const auto& value : values)
+    for (const auto& value : strings)
         arr.add(value);
-    return arr;
+    return juce::var(arr);
+}
+
+juce::var makeNumberArrayVar(std::initializer_list<double> values) {
+    juce::Array<juce::var> arr;
+    for (double value : values)
+        arr.add(value);
+    return juce::var(arr);
+}
+
+juce::String keyToString(const ProjectInfo& info) {
+    if (info.keyRoot < 0 || info.keyRoot >= kNames.size())
+        return "Unknown";
+    return kNames[info.keyRoot] + juce::String(info.keyQuality == 1 ? " minor" : " major");
 }
 
 const TrackInfo* findTrackById(const std::vector<TrackInfo>& tracks, TrackId trackId) {
-    for (const auto& track : tracks) {
-        if (track.id == trackId)
-            return &track;
-    }
-    return nullptr;
+    auto it = std::find_if(tracks.begin(), tracks.end(), [trackId](const TrackInfo& track) {
+        return track.id == trackId;
+    });
+    return it != tracks.end() ? &(*it) : nullptr;
 }
 
-const ClipInfo* findClipById(const std::vector<ClipInfo>& clips, ClipId clipId) {
+juce::String clipDisplayName(const ClipInfo& clip) {
+    return clip.name.isNotEmpty() ? clip.name : (juce::String(getClipTypeName(clip.type)) + " Clip");
+}
+
+SelectionSnapshot captureSelection(double projectTempo, const std::vector<TrackInfo>& tracks,
+                                   const std::vector<ClipInfo>& clips) {
+    SelectionSnapshot snapshot;
+    auto& selectionManager = SelectionManager::getInstance();
+
+    auto addTrackName = [&snapshot, &tracks](TrackId trackId) {
+        const auto* track = findTrackById(tracks, trackId);
+        if (track && !snapshot.selectedTrackNames.contains(track->name))
+            snapshot.selectedTrackNames.add(track->name);
+    };
+
+    auto addClipName = [&snapshot, &clips](ClipId clipId) {
+        auto it = std::find_if(clips.begin(), clips.end(), [clipId](const ClipInfo& clip) {
+            return clip.id == clipId;
+        });
+        if (it != clips.end()) {
+            auto name = clipDisplayName(*it);
+            if (!snapshot.selectedClipNames.contains(name))
+                snapshot.selectedClipNames.add(name);
+        }
+    };
+
+    if (selectionManager.hasTimeRangeSelection()) {
+        const auto& range = selectionManager.getTimeRangeSelection();
+        snapshot.mode = "time_range";
+        snapshot.hasBars = true;
+        snapshot.startTime = range.startTime;
+        snapshot.endTime = range.endTime;
+        const double startBeat = (range.startTime * projectTempo) / 60.0;
+        const double endBeat = (range.endTime * projectTempo) / 60.0;
+        snapshot.startBar = (startBeat / kBeatsPerBar) + 1.0;
+        snapshot.endBar = juce::jmax(snapshot.startBar, endBeat / kBeatsPerBar);
+        for (auto trackId : range.trackIds) {
+            snapshot.trackIds.insert(trackId);
+            addTrackName(trackId);
+        }
+        return snapshot;
+    }
+
+    const auto selectionType = selectionManager.getSelectionType();
+    if (selectionType == SelectionType::Track || selectionType == SelectionType::MultiTrack) {
+        snapshot.mode = selectionType == SelectionType::Track ? "selected_track" : "selected_tracks";
+        for (auto trackId : selectionManager.getSelectedTracks()) {
+            snapshot.trackIds.insert(trackId);
+            addTrackName(trackId);
+        }
+        auto singleTrack = selectionManager.getSelectedTrack();
+        if (singleTrack != INVALID_TRACK_ID) {
+            snapshot.trackIds.insert(singleTrack);
+            addTrackName(singleTrack);
+        }
+        return snapshot;
+    }
+
+    if (selectionType == SelectionType::Clip || selectionType == SelectionType::MultiClip) {
+        snapshot.mode = selectionType == SelectionType::Clip ? "selected_clip" : "selected_clips";
+        auto addClip = [&snapshot, &addTrackName, &addClipName, &clips](ClipId clipId) {
+            snapshot.clipIds.insert(clipId);
+            addClipName(clipId);
+            auto it = std::find_if(clips.begin(), clips.end(), [clipId](const ClipInfo& clip) {
+                return clip.id == clipId;
+            });
+            if (it != clips.end()) {
+                snapshot.trackIds.insert(it->trackId);
+                addTrackName(it->trackId);
+            }
+        };
+
+        for (auto clipId : selectionManager.getSelectedClips())
+            addClip(clipId);
+        auto singleClip = selectionManager.getSelectedClip();
+        if (singleClip != INVALID_CLIP_ID)
+            addClip(singleClip);
+
+        if (!snapshot.clipIds.empty()) {
+            double minBeat = std::numeric_limits<double>::max();
+            double maxBeat = 0.0;
+            for (const auto& clip : clips) {
+                if (snapshot.clipIds.count(clip.id) == 0)
+                    continue;
+                minBeat = std::min(minBeat, clip.getStartBeats(projectTempo));
+                maxBeat = std::max(maxBeat, clip.getEndBeats(projectTempo));
+            }
+            if (minBeat != std::numeric_limits<double>::max()) {
+                snapshot.hasBars = true;
+                snapshot.startBar = (minBeat / kBeatsPerBar) + 1.0;
+                snapshot.endBar = juce::jmax(snapshot.startBar, maxBeat / kBeatsPerBar);
+                snapshot.startTime = (minBeat * 60.0) / projectTempo;
+                snapshot.endTime = (maxBeat * 60.0) / projectTempo;
+            }
+        }
+        return snapshot;
+    }
+
+    return snapshot;
+}
+
+juce::String scopeModeToString(ExportScopeMode scopeMode) {
+    switch (scopeMode) {
+        case ExportScopeMode::EntireProject:
+            return "entire_project";
+        case ExportScopeMode::CurrentSelection:
+            return "current_selection";
+        case ExportScopeMode::SelectedTracks:
+            return "selected_tracks";
+        case ExportScopeMode::SelectedClips:
+            return "selected_clips";
+        case ExportScopeMode::SelectedBars:
+            return "selected_bars";
+    }
+    return "entire_project";
+}
+
+void fillTrackNames(SelectionSnapshot& snapshot, const std::vector<TrackInfo>& tracks) {
+    snapshot.selectedTrackNames.clear();
+    for (auto trackId : snapshot.trackIds) {
+        if (const auto* track = findTrackById(tracks, trackId)) {
+            if (!snapshot.selectedTrackNames.contains(track->name))
+                snapshot.selectedTrackNames.add(track->name);
+        }
+    }
+}
+
+void fillClipNames(SelectionSnapshot& snapshot, const std::vector<ClipInfo>& clips) {
+    snapshot.selectedClipNames.clear();
+    for (auto clipId : snapshot.clipIds) {
+        auto it = std::find_if(clips.begin(), clips.end(), [clipId](const ClipInfo& clip) {
+            return clip.id == clipId;
+        });
+        if (it != clips.end()) {
+            auto name = clipDisplayName(*it);
+            if (!snapshot.selectedClipNames.contains(name))
+                snapshot.selectedClipNames.add(name);
+        }
+    }
+}
+
+void deriveBarBoundsFromClips(SelectionSnapshot& snapshot, const std::vector<ClipInfo>& clips,
+                              double projectTempo) {
+    if (snapshot.clipIds.empty())
+        return;
+
+    double minBeat = std::numeric_limits<double>::max();
+    double maxBeat = 0.0;
     for (const auto& clip : clips) {
-        if (clip.id == clipId)
-            return &clip;
+        if (snapshot.clipIds.count(clip.id) == 0)
+            continue;
+        minBeat = std::min(minBeat, clip.getStartBeats(projectTempo));
+        maxBeat = std::max(maxBeat, clip.getEndBeats(projectTempo));
+        snapshot.trackIds.insert(clip.trackId);
     }
-    return nullptr;
+
+    if (minBeat == std::numeric_limits<double>::max())
+        return;
+
+    snapshot.hasBars = true;
+    snapshot.startBar = (minBeat / kBeatsPerBar) + 1.0;
+    snapshot.endBar = juce::jmax(snapshot.startBar, maxBeat / kBeatsPerBar);
+    snapshot.startTime = (minBeat * 60.0) / projectTempo;
+    snapshot.endTime = (maxBeat * 60.0) / projectTempo;
 }
 
-ScopeContext resolveScope(const ProjectBriefExportOptions& options,
-                          const std::vector<TrackInfo>& tracks,
-                          const std::vector<ClipInfo>& clips,
-                          const ProjectInfo& project) {
-    ScopeContext scope;
-    auto& selection = SelectionManager::getInstance();
+SelectionSnapshot deriveSelectionForScope(const SelectionSnapshot& actual,
+                                          ExportScopeMode requestedScope,
+                                          const std::vector<TrackInfo>& tracks,
+                                          const std::vector<ClipInfo>& clips,
+                                          double projectTempo) {
+    SelectionSnapshot derived;
+    derived.requestedMode = scopeModeToString(requestedScope);
 
-    auto effectiveMode = options.scopeMode;
-    if (effectiveMode == ProjectBriefScopeMode::Auto && options.preferSelectionContext) {
-        if (selection.hasTimeRangeSelection())
-            effectiveMode = ProjectBriefScopeMode::TimeRange;
-        else if (selection.getSelectedClip() != INVALID_CLIP_ID || selection.getSelectedClipCount() > 0)
-            effectiveMode = ProjectBriefScopeMode::SelectedClip;
-        else if (selection.getSelectedTrack() != INVALID_TRACK_ID ||
-                 selection.getSelectedTrackCount() > 0)
-            effectiveMode = ProjectBriefScopeMode::SelectedTrack;
-        else
-            effectiveMode = ProjectBriefScopeMode::EntireProject;
-    } else if (effectiveMode == ProjectBriefScopeMode::Auto) {
-        effectiveMode = ProjectBriefScopeMode::EntireProject;
+    if (requestedScope == ExportScopeMode::EntireProject) {
+        derived.mode = "entire_project";
+        derived.appliedMode = derived.mode;
+        return derived;
     }
 
-    scope.mode = effectiveMode;
-    scope.modeName = modeName(effectiveMode);
-
-    switch (effectiveMode) {
-        case ProjectBriefScopeMode::TimeRange: {
-            const auto& timeRange = selection.getTimeRangeSelection();
-            if (timeRange.isValid()) {
-                scope.trackIds = timeRange.trackIds;
-                scope.startBeats = (timeRange.startTime * project.tempo) / 60.0;
-                scope.endBeats = (timeRange.endTime * project.tempo) / 60.0;
-                scope.hasBarRange = true;
-                break;
-            }
-            [[fallthrough]];
-        }
-        case ProjectBriefScopeMode::SelectedClip: {
-            const auto selectedClip = selection.getSelectedClip();
-            if (selectedClip != INVALID_CLIP_ID)
-                scope.clipIds.insert(selectedClip);
-            for (auto clipId : selection.getSelectedClips())
-                scope.clipIds.insert(clipId);
-
-            if (!scope.clipIds.empty()) {
-                std::set<TrackId> uniqueTracks;
-                double earliest = std::numeric_limits<double>::max();
-                double latest = 0.0;
-                for (auto clipId : scope.clipIds) {
-                    if (const auto* clip = findClipById(clips, clipId)) {
-                        uniqueTracks.insert(clip->trackId);
-                        earliest = std::min(earliest, clip->getStartBeats(project.tempo));
-                        latest = std::max(latest, clip->getEndBeats(project.tempo));
-                        if (scope.selectedClipName.isEmpty())
-                            scope.selectedClipName = clip->name;
-                    }
-                }
-                scope.trackIds.assign(uniqueTracks.begin(), uniqueTracks.end());
-                if (earliest != std::numeric_limits<double>::max()) {
-                    scope.startBeats = earliest;
-                    scope.endBeats = latest;
-                    scope.hasBarRange = true;
-                }
-                if (scope.trackIds.size() == 1) {
-                    if (const auto* track = findTrackById(tracks, scope.trackIds.front()))
-                        scope.selectedTrackName = track->name;
-                }
-                break;
-            }
-            [[fallthrough]];
-        }
-        case ProjectBriefScopeMode::SelectedTrack: {
-            std::set<TrackId> uniqueTracks;
-            if (selection.getSelectedTrack() != INVALID_TRACK_ID)
-                uniqueTracks.insert(selection.getSelectedTrack());
-            for (auto trackId : selection.getSelectedTracks())
-                uniqueTracks.insert(trackId);
-
-            if (!uniqueTracks.empty()) {
-                scope.trackIds.assign(uniqueTracks.begin(), uniqueTracks.end());
-                if (scope.trackIds.size() == 1) {
-                    if (const auto* track = findTrackById(tracks, scope.trackIds.front()))
-                        scope.selectedTrackName = track->name;
-                }
-                break;
-            }
-            [[fallthrough]];
-        }
-        case ProjectBriefScopeMode::EntireProject:
-        case ProjectBriefScopeMode::Auto: {
-            for (const auto& track : tracks)
-                scope.trackIds.push_back(track.id);
-            break;
-        }
+    if (requestedScope == ExportScopeMode::CurrentSelection) {
+        derived = actual;
+        derived.requestedMode = scopeModeToString(requestedScope);
+        derived.appliedMode = actual.mode;
+        return derived;
     }
 
-    if (scope.trackIds.empty()) {
-        for (const auto& track : tracks)
-            scope.trackIds.push_back(track.id);
-        scope.mode = ProjectBriefScopeMode::EntireProject;
-        scope.modeName = "project";
+    if (requestedScope == ExportScopeMode::SelectedTracks) {
+        derived.mode = "selected_tracks";
+        derived.appliedMode = derived.mode;
+        derived.trackIds = actual.trackIds;
+        fillTrackNames(derived, tracks);
+        if (derived.trackIds.empty()) {
+            derived.warning = "No selected track context was available. Falling back to entire project.";
+            derived.mode = "entire_project";
+            derived.appliedMode = derived.mode;
+        }
+        return derived;
     }
 
-    return scope;
+    if (requestedScope == ExportScopeMode::SelectedClips) {
+        derived.mode = "selected_clips";
+        derived.appliedMode = derived.mode;
+        derived.clipIds = actual.clipIds;
+        derived.trackIds = actual.trackIds;
+
+        if (derived.clipIds.empty()) {
+            for (const auto& clip : clips) {
+                const bool trackMatches = actual.trackIds.empty() || actual.trackIds.count(clip.trackId) > 0;
+                const bool barMatches = !actual.hasBars || clip.overlaps(actual.startTime, actual.endTime);
+                if (trackMatches && barMatches)
+                    derived.clipIds.insert(clip.id);
+            }
+            if (!derived.clipIds.empty()) {
+                derived.appliedMode = actual.hasBars ? "selected_clips_from_bars" : "selected_clips_from_tracks";
+            }
+        }
+
+        fillClipNames(derived, clips);
+        deriveBarBoundsFromClips(derived, clips, projectTempo);
+        fillTrackNames(derived, tracks);
+        if (derived.clipIds.empty()) {
+            derived.warning = "No clips were available for the requested clip scope. Falling back to current selection.";
+            derived = actual;
+            derived.requestedMode = scopeModeToString(requestedScope);
+            derived.appliedMode = actual.mode;
+        }
+        return derived;
+    }
+
+    if (requestedScope == ExportScopeMode::SelectedBars) {
+        derived.mode = "selected_bars";
+        derived.appliedMode = derived.mode;
+
+        if (actual.hasBars) {
+            derived.hasBars = true;
+            derived.startBar = actual.startBar;
+            derived.endBar = actual.endBar;
+            derived.startTime = actual.startTime;
+            derived.endTime = actual.endTime;
+            derived.trackIds = actual.trackIds;
+            fillTrackNames(derived, tracks);
+            return derived;
+        }
+
+        derived.clipIds = actual.clipIds;
+        deriveBarBoundsFromClips(derived, clips, projectTempo);
+        fillClipNames(derived, clips);
+        fillTrackNames(derived, tracks);
+        if (derived.hasBars) {
+            derived.appliedMode = "selected_bars_from_clips";
+            return derived;
+        }
+
+        derived.warning = "No bar range was selected. Falling back to current selection.";
+        derived = actual;
+        derived.requestedMode = scopeModeToString(requestedScope);
+        derived.appliedMode = actual.mode;
+        return derived;
+    }
+
+    return actual;
 }
 
-juce::String defaultGoalHint(const juce::String& formatId, const ScopeContext& scope) {
-    if (formatId == "MAGDA_ANALYSIS_BRIEF_V1") {
-        if (scope.mode == ProjectBriefScopeMode::TimeRange || scope.mode == ProjectBriefScopeMode::SelectedClip)
-            return "Analyze the selected passage for arrangement issues, missing support, and transition ideas.";
-        return "Analyze arrangement density, section balance, and missing musical roles.";
+std::vector<TrackInfo> filterTracks(const std::vector<TrackInfo>& allTracks,
+                                    const SelectionSnapshot& selection, bool selectionOnly) {
+    if (!selectionOnly || (selection.trackIds.empty() && selection.clipIds.empty() && !selection.hasBars))
+        return allTracks;
+
+    std::vector<TrackInfo> filtered;
+    for (const auto& track : allTracks) {
+        if (selection.trackIds.count(track.id) > 0)
+            filtered.push_back(track);
+    }
+    return filtered.empty() ? allTracks : filtered;
+}
+
+std::vector<ClipInfo> filterClipsForTrack(const std::vector<ClipInfo>& allClips, TrackId trackId,
+                                          const SelectionSnapshot& selection,
+                                          bool selectionOnly) {
+    std::vector<ClipInfo> filtered;
+    for (const auto& clip : allClips) {
+        if (clip.trackId != trackId)
+            continue;
+
+        if (!selectionOnly) {
+            filtered.push_back(clip);
+            continue;
+        }
+
+        if (!selection.clipIds.empty()) {
+            if (selection.clipIds.count(clip.id) > 0)
+                filtered.push_back(clip);
+            continue;
+        }
+
+        if (selection.hasBars &&
+            (selection.mode == "time_range" || selection.mode == "selected_bars" ||
+             selection.mode == "selected_bars_from_clips")) {
+            if (clip.overlaps(selection.startTime, selection.endTime))
+                filtered.push_back(clip);
+            continue;
+        }
+
+        if (!selection.trackIds.empty() && selection.trackIds.count(trackId) > 0)
+            filtered.push_back(clip);
+    }
+    return filtered;
+}
+
+juce::var buildProjectObject(const ProjectInfo& info) {
+    auto* projectObj = new juce::DynamicObject();
+    projectObj->setProperty("name", info.name);
+    projectObj->setProperty("tempo", info.tempo);
+    projectObj->setProperty(
+        "time_signature",
+        makeNumberArrayVar({static_cast<double>(info.timeSignatureNumerator),
+                            static_cast<double>(info.timeSignatureDenominator)}));
+    projectObj->setProperty("key", keyToString(info));
+    projectObj->setProperty("loop_enabled", info.loopEnabled);
+    return juce::var(projectObj);
+}
+
+juce::var buildScopeObject(const SelectionSnapshot& selection) {
+    auto* scopeObj = new juce::DynamicObject();
+    scopeObj->setProperty("mode", selection.mode);
+    scopeObj->setProperty("requested_mode", selection.requestedMode);
+    scopeObj->setProperty("applied_mode", selection.appliedMode);
+    if (!selection.selectedTrackNames.isEmpty())
+        scopeObj->setProperty("selected_tracks", makeStringArrayVar(selection.selectedTrackNames));
+    if (!selection.selectedClipNames.isEmpty())
+        scopeObj->setProperty("selected_clips", makeStringArrayVar(selection.selectedClipNames));
+    if (selection.hasBars)
+        scopeObj->setProperty("bars", makeNumberArrayVar({selection.startBar, selection.endBar}));
+    if (selection.warning.isNotEmpty())
+        scopeObj->setProperty("warning", selection.warning);
+    return juce::var(scopeObj);
+}
+
+juce::var buildTrackObject(const TrackSummary& summary) {
+    auto* trackObj = new juce::DynamicObject();
+    trackObj->setProperty("name", summary.name);
+    trackObj->setProperty("role", summary.role);
+    trackObj->setProperty("type", summary.type);
+    trackObj->setProperty("selected", summary.selected);
+    trackObj->setProperty("summary", summary.summary);
+    trackObj->setProperty("clip_count", summary.clipCount);
+    trackObj->setProperty("midi_clip_count", summary.midiClipCount);
+    trackObj->setProperty("audio_clip_count", summary.audioClipCount);
+    trackObj->setProperty("note_count", summary.noteCount);
+    if (!summary.chords.isEmpty())
+        trackObj->setProperty("chords", makeStringArrayVar(summary.chords));
+
+    juce::Array<juce::var> clipArray;
+    for (const auto& clip : summary.clips) {
+        auto* clipObj = new juce::DynamicObject();
+        clipObj->setProperty("name", clip.name);
+        clipObj->setProperty("kind", clip.kind);
+        clipObj->setProperty("view", clip.view);
+        clipObj->setProperty("start_bar", clip.startBar);
+        clipObj->setProperty("length_bars", clip.lengthBars);
+        clipObj->setProperty("note_count", clip.noteCount);
+        clipObj->setProperty("chord_count", clip.chordCount);
+        clipObj->setProperty("summary", clip.summary);
+        if (!clip.chords.isEmpty())
+            clipObj->setProperty("chords", makeStringArrayVar(clip.chords));
+        clipArray.add(juce::var(clipObj));
+    }
+    if (!clipArray.isEmpty())
+        trackObj->setProperty("clips", juce::var(clipArray));
+
+    return juce::var(trackObj);
+}
+
+void fillTracksArray(juce::DynamicObject& root, const ExportOptions& options, bool selectionOnly,
+                     double& outTotalBars) {
+    const auto& projectManager = ProjectManager::getInstance();
+    const auto& projectInfo = projectManager.getCurrentProjectInfo();
+    const auto& trackManager = TrackManager::getInstance();
+    const auto& clipManager = ClipManager::getInstance();
+
+    auto allTracks = trackManager.getTracks();
+    auto allClips = clipManager.getClips();
+    auto rawSelection = captureSelection(projectInfo.tempo, allTracks, allClips);
+    auto scopeMode = options.scopeMode;
+    if (options.selectionOnly && scopeMode == ExportScopeMode::EntireProject)
+        scopeMode = ExportScopeMode::CurrentSelection;
+    auto selection = deriveSelectionForScope(rawSelection, scopeMode, allTracks, allClips,
+                                             projectInfo.tempo);
+    const bool shouldFilter = scopeMode != ExportScopeMode::EntireProject;
+    auto filteredTracks = filterTracks(allTracks, selection, shouldFilter);
+
+    root.setProperty("project", buildProjectObject(projectInfo));
+    root.setProperty("scope", buildScopeObject(selection));
+
+    juce::Array<juce::var> trackArray;
+    std::vector<TrackSummary> summaries;
+
+    for (const auto& track : filteredTracks) {
+        auto trackClips = filterClipsForTrack(allClips, track.id, selection, shouldFilter);
+        auto summary = ProjectSummaryAnalyzer::summarizeTrack(track, trackClips, projectInfo.tempo,
+                                                              options.includeClipDetails);
+        summary.selected = selection.trackIds.count(track.id) > 0;
+        trackArray.add(buildTrackObject(summary));
+        summaries.push_back(summary);
+
+        for (const auto& clip : trackClips) {
+            if (clip.view != ClipView::Arrangement)
+                continue;
+            outTotalBars = std::max(outTotalBars, clip.getEndBeats(projectInfo.tempo) / kBeatsPerBar);
+        }
     }
 
-    if (scope.mode == ProjectBriefScopeMode::SelectedClip || scope.mode == ProjectBriefScopeMode::TimeRange)
-        return "Generate continuation or variation that fits the selected scope without breaking the current groove.";
-    if (scope.mode == ProjectBriefScopeMode::SelectedTrack)
-        return "Generate material that supports the selected track while staying compatible with the rest of the project.";
-    return "Generate complementary musical ideas that fit the current project context.";
+    root.setProperty("tracks", juce::var(trackArray));
+    root.setProperty("track_count", static_cast<int>(filteredTracks.size()));
+    root.setProperty("arrangement_summary",
+                     ProjectSummaryAnalyzer::summarizeArrangement(summaries, outTotalBars));
+    root.setProperty("potential_issues",
+                     makeStringArrayVar(ProjectSummaryAnalyzer::suggestIssues(summaries, outTotalBars)));
 }
 
 }  // namespace
 
-juce::String ProjectBriefExporter::exportBriefInternal(const juce::String& formatId,
-                                                       const ProjectBriefExportOptions& options,
-                                                       bool analysisMode) {
-    auto project = ProjectManager::getInstance().getCurrentProjectInfo();
-    if (project.name.trim().isEmpty())
-        project.name = ProjectManager::getInstance().getProjectName();
-    if (project.name.trim().isEmpty())
-        project.name = "Untitled Project";
+juce::var ProjectBriefExporter::buildMusicBriefVar(const ExportOptions& options, bool selectionOnly,
+                                                   const juce::String& formatName) {
+    auto* rootObj = new juce::DynamicObject();
+    rootObj->setProperty("format", formatName);
 
-    auto& trackManager = TrackManager::getInstance();
-    auto& clipManager = ClipManager::getInstance();
+    double totalBars = 0.0;
+    fillTracksArray(*rootObj, options, selectionOnly, totalBars);
+    rootObj->setProperty("estimated_total_bars", totalBars);
+    rootObj->setProperty(
+        "goal",
+        options.goalHint.isNotEmpty()
+            ? options.goalHint
+            : juce::String("Generate musical ideas that fit the current project context."));
 
-    const auto& tracks = trackManager.getTracks();
-    auto allClips = clipManager.getClips();
-
-    auto scope = resolveScope(options, tracks, allClips, project);
-
-    auto* root = new juce::DynamicObject();
-    root->setProperty("format", formatId);
-
-    auto* projectObj = new juce::DynamicObject();
-    projectObj->setProperty("name", project.name);
-    projectObj->setProperty("tempo", project.tempo);
-    juce::Array<juce::var> timeSig;
-    timeSig.add(project.timeSignatureNumerator);
-    timeSig.add(project.timeSignatureDenominator);
-    projectObj->setProperty("time_signature", juce::var(timeSig));
-    projectObj->setProperty("key", ProjectSummaryAnalyzer::describeKey(project));
-    root->setProperty("project", juce::var(projectObj));
-
-    auto* scopeObj = new juce::DynamicObject();
-    scopeObj->setProperty("mode", scope.modeName);
-    if (scope.selectedTrackName.isNotEmpty())
-        scopeObj->setProperty("selected_track", scope.selectedTrackName);
-    if (scope.selectedClipName.isNotEmpty())
-        scopeObj->setProperty("selected_clip", scope.selectedClipName);
-    if (scope.hasBarRange) {
-        juce::Array<juce::var> bars;
-        bars.add(ProjectSummaryAnalyzer::toBarNumber(scope.startBeats, project));
-        bars.add(ProjectSummaryAnalyzer::toBarNumber(scope.endBeats, project));
-        scopeObj->setProperty("bars", juce::var(bars));
-    }
-    root->setProperty("scope", juce::var(scopeObj));
-
-    juce::Array<juce::var> tracksArray;
-    int exportedTracks = 0;
-    for (auto trackId : scope.trackIds) {
-        const auto* track = findTrackById(tracks, trackId);
-        if (track == nullptr)
-            continue;
-
-        std::vector<const ClipInfo*> relevantClips;
-        for (const auto& clip : allClips) {
-            if (clip.trackId != trackId)
-                continue;
-            if (scope.hasBarRange) {
-                auto clipStart = clip.getStartBeats(project.tempo);
-                auto clipEnd = clip.getEndBeats(project.tempo);
-                if (clipEnd < scope.startBeats || clipStart > scope.endBeats)
-                    continue;
-            }
-            if (!scope.clipIds.empty() && scope.mode == ProjectBriefScopeMode::SelectedClip &&
-                scope.trackIds.size() == 1) {
-                // Keep neighboring clips on the same track for context.
-            }
-            relevantClips.push_back(&clip);
-        }
-
-        auto* trackObj = new juce::DynamicObject();
-        trackObj->setProperty("name", track->name);
-        trackObj->setProperty("type", juce::String(getTrackTypeName(track->type)));
-        trackObj->setProperty("role", ProjectSummaryAnalyzer::inferTrackRole(*track));
-        trackObj->setProperty("summary",
-                              ProjectSummaryAnalyzer::summariseTrack(*track, relevantClips, project));
-
-        auto chords = ProjectSummaryAnalyzer::collectChordNames(relevantClips, 8);
-        if (!chords.isEmpty())
-            trackObj->setProperty("chords", juce::var(toVarArray(chords)));
-
-        juce::Array<juce::var> clipSummaries;
-        int clipBudget = analysisMode ? 4 : 2;
-        for (int i = 0; i < static_cast<int>(relevantClips.size()) && i < clipBudget; ++i) {
-            auto* clipObj = new juce::DynamicObject();
-            const auto& clip = *relevantClips[static_cast<size_t>(i)];
-            clipObj->setProperty("name", clip.name);
-            clipObj->setProperty("kind", clipTypeName(clip));
-            clipObj->setProperty("start_bar",
-                                 ProjectSummaryAnalyzer::toBarNumber(clip.getStartBeats(project.tempo), project));
-            clipObj->setProperty("length_bars",
-                                 (clip.getEndBeats(project.tempo) - clip.getStartBeats(project.tempo)) /
-                                     juce::jmax(1.0, ProjectSummaryAnalyzer::beatsPerBar(project)));
-            clipObj->setProperty("summary",
-                                 clip.type == ClipType::MIDI
-                                     ? ProjectSummaryAnalyzer::describeMidiClip(clip, project)
-                                     : ProjectSummaryAnalyzer::describeAudioClip(clip, project));
-            clipSummaries.add(juce::var(clipObj));
-        }
-        if (clipSummaries.size() > 0)
-            trackObj->setProperty("clips", juce::var(clipSummaries));
-
-        tracksArray.add(juce::var(trackObj));
-        exportedTracks++;
-        if (exportedTracks >= options.maxTracks)
-            break;
-    }
-    root->setProperty("tracks", juce::var(tracksArray));
-
-    if (analysisMode) {
-        auto windows = ProjectSummaryAnalyzer::estimateArrangementWindows(tracks, allClips, project, 8);
-        juce::Array<juce::var> windowArray;
-        for (const auto& window : windows) {
-            auto* windowObj = new juce::DynamicObject();
-            juce::Array<juce::var> bars;
-            bars.add(window.startBar);
-            bars.add(window.endBar);
-            windowObj->setProperty("bars", juce::var(bars));
-            windowObj->setProperty("density", window.density);
-            windowObj->setProperty("active_tracks", juce::var(toVarArray(window.activeTrackNames)));
-            windowObj->setProperty("active_roles", juce::var(toVarArray(window.activeRoles)));
-            windowArray.add(juce::var(windowObj));
-            if (windowArray.size() >= 12)
-                break;
-        }
-        root->setProperty("arrangement_windows", juce::var(windowArray));
-
-        auto gaps = ProjectSummaryAnalyzer::findPotentialGaps(windows, 6);
-        if (!gaps.isEmpty())
-            root->setProperty("potential_gaps", juce::var(toVarArray(gaps)));
-    }
-
-    auto goal = options.goalHint.trim();
-    if (goal.isEmpty())
-        goal = defaultGoalHint(formatId, scope);
-    root->setProperty("goal", goal);
-
-    return juce::JSON::toString(juce::var(root), true);
+    return juce::var(rootObj);
 }
 
-juce::String ProjectBriefExporter::exportMusicBrief(const ProjectBriefExportOptions& options) {
-    return exportBriefInternal("MAGDA_MUSIC_BRIEF_V1", options, false);
+juce::var ProjectBriefExporter::buildAnalysisBriefVar(const ExportOptions& options,
+                                                      bool selectionOnly,
+                                                      const juce::String& formatName) {
+    auto* rootObj = new juce::DynamicObject();
+    rootObj->setProperty("format", formatName);
+
+    double totalBars = 0.0;
+    fillTracksArray(*rootObj, options, selectionOnly, totalBars);
+    rootObj->setProperty("estimated_total_bars", totalBars);
+    rootObj->setProperty(
+        "analysis_focus",
+        options.goalHint.isNotEmpty() ? options.goalHint
+                                      : juce::String("Analyze arrangement, density, balance, and missing parts."));
+
+    return juce::var(rootObj);
 }
 
-juce::String ProjectBriefExporter::exportAnalysisBrief(const ProjectBriefExportOptions& options) {
-    return exportBriefInternal("MAGDA_ANALYSIS_BRIEF_V1", options, true);
+juce::String ProjectBriefExporter::exportMusicBrief(const ExportOptions& options) {
+    return juce::JSON::toString(buildMusicBriefVar(options, options.selectionOnly,
+                                                   "MAGDA_MUSIC_BRIEF_V1"),
+                                true);
 }
 
-juce::String ProjectBriefExporter::exportSelectionBrief(const ProjectBriefExportOptions& options) {
-    auto adjusted = options;
-    adjusted.scopeMode = ProjectBriefScopeMode::Auto;
-    adjusted.preferSelectionContext = true;
-    return exportBriefInternal("MAGDA_SELECTION_BRIEF_V1", adjusted, false);
+juce::String ProjectBriefExporter::exportAnalysisBrief(const ExportOptions& options) {
+    return juce::JSON::toString(buildAnalysisBriefVar(options, options.selectionOnly,
+                                                      "MAGDA_ANALYSIS_BRIEF_V1"),
+                                true);
+}
+
+juce::String ProjectBriefExporter::exportSelectionBrief(const ExportOptions& options) {
+    ExportOptions effective = options;
+    effective.selectionOnly = true;
+    if (effective.scopeMode == ExportScopeMode::EntireProject)
+        effective.scopeMode = ExportScopeMode::CurrentSelection;
+    return juce::JSON::toString(buildMusicBriefVar(effective, true, "MAGDA_SELECTION_BRIEF_V1"),
+                                true);
 }
 
 juce::String ProjectBriefExporter::exportFullProjectJson() {
-    auto project = ProjectManager::getInstance().getCurrentProjectInfo();
-    if (project.name.trim().isEmpty())
-        project.name = ProjectManager::getInstance().getProjectName();
-    return juce::JSON::toString(ProjectSerializer::serializeProject(project), true);
+    const auto& projectInfo = ProjectManager::getInstance().getCurrentProjectInfo();
+    auto serialized = ProjectSerializer::serializeProject(projectInfo);
+    if (auto* root = serialized.getDynamicObject())
+        root->setProperty("format", "MAGDA_PROJECT_JSON_V1");
+    return juce::JSON::toString(serialized, true);
 }
 
 }  // namespace magda

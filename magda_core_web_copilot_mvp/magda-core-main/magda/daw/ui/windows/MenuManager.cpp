@@ -82,6 +82,10 @@ juce::PopupMenu MenuManager::getMenuForIndex(int topLevelMenuIndex, const juce::
         menu.addSeparator();
         menu.addItem(ExportAudio, "Export Audio...", true, false);
         menu.addItem(ExportMidi, "Export MIDI...", true, false);
+        menu.addSeparator();
+        menu.addItem(CopyMusicBrief, "Copy Music Brief", true, false);
+        menu.addItem(CopyAnalysisBrief, "Copy Analysis Brief", true, false);
+        menu.addItem(CopySelectionBrief, "Copy Selection Brief", true, false);
 
 #if !JUCE_MAC
         menu.addSeparator();
@@ -273,6 +277,18 @@ void MenuManager::menuItemSelected(int menuItemID, int topLevelMenuIndex) {
         case ExportMidi:
             if (callbacks_.onExportMidi)
                 callbacks_.onExportMidi();
+            break;
+        case CopyMusicBrief:
+            if (callbacks_.onCopyMusicBrief)
+                callbacks_.onCopyMusicBrief();
+            break;
+        case CopyAnalysisBrief:
+            if (callbacks_.onCopyAnalysisBrief)
+                callbacks_.onCopyAnalysisBrief();
+            break;
+        case CopySelectionBrief:
+            if (callbacks_.onCopySelectionBrief)
+                callbacks_.onCopySelectionBrief();
             break;
         case Quit:
             if (callbacks_.onQuit)

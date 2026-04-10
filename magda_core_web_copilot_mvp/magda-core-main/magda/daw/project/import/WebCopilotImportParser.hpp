@@ -7,58 +7,40 @@
 #include "../../../agents/compact_parser.hpp"
 
 namespace magda {
-namespace dsl {
-class Interpreter;
-}
 
-enum class WebCopilotFormat {
-    Unknown,
-    MagdaCompactV1,
-    MagdaImportJsonV1,
-    MagdaDslV1,
-    LegacyCompact
-};
+enum class WebCopilotInputFormat { Unknown, CompactV1, JsonV1, DslV1 };
 
 struct ImportPreview {
-    bool valid = false;
-    bool destructive = false;
-    WebCopilotFormat format = WebCopilotFormat::Unknown;
-    juce::String detectedFormatName;
-    juce::String error;
-    juce::String warning;
-    juce::StringArray summaryLines;
-    std::vector<Instruction> instructions;
-    juce::String rawDsl;
+    WebCopilotInputFormat format = WebCopilotInputFormat::Unknown;
+    juce::String formatName;
+    juce::String normalizedText;
+    std::vector<Instruction> compactInstructions;
+    juce::StringArray actions;
+    juce::StringArray warnings;
+    juce::StringArray targetTracks;
     int trackCreates = 0;
     int clipCreates = 0;
+    int fxAdds = 0;
     int noteAdds = 0;
     int chordAdds = 0;
-    int fxAdds = 0;
+    int arpAdds = 0;
+    bool destructive = false;
+    bool valid = false;
+    juce::String error;
 };
 
-/**
- * @brief Parser and validator for manual ChatGPT-web import workflows.
- */
+struct WebCopilotApplyOptions {
+    bool overwriteExistingClips = false;
+};
+
 class WebCopilotImportParser {
   public:
-    ImportPreview parse(const juce::String& rawText) const;
+    ImportPreview parse(const juce::String& input) const;
+    bool apply(const ImportPreview& preview, juce::String& outResults,
+               const WebCopilotApplyOptions& options = {}) const;
 
-    static juce::String formatName(WebCopilotFormat format);
-
-  private:
-    static juce::String stripCodeFence(const juce::String& rawText);
-    static std::vector<juce::String> tokenizePreservingQuotes(const juce::String& line);
-    static juce::String trimQuotes(const juce::String& value);
-    static bool isNumeric(const juce::String& value);
-    static TrackRef parseTrackRefToken(const juce::String& token);
-
-    ImportPreview parseCompactV1(const juce::String& text) const;
-    ImportPreview parseImportJsonV1(const juce::String& text) const;
-    ImportPreview parseDslV1(const juce::String& text) const;
-    ImportPreview parseLegacyCompact(const juce::String& text) const;
-
-    static void addPreviewLine(ImportPreview& preview, const juce::String& line);
-    static void summariseInstructions(ImportPreview& preview);
+    static juce::String normalizeInput(const juce::String& input);
+    static juce::String detectFormatName(const juce::String& input);
 };
 
 }  // namespace magda

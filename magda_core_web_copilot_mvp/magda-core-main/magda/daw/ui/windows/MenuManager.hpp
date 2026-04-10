@@ -21,6 +21,9 @@ class MenuManager : public juce::MenuBarModel, public UndoManagerListener {
         std::function<void()> onImportAudio;
         std::function<void()> onExportAudio;
         std::function<void()> onExportMidi;
+        std::function<void()> onCopyMusicBrief;
+        std::function<void()> onCopyAnalysisBrief;
+        std::function<void()> onCopySelectionBrief;
         std::function<void()> onQuit;
         std::function<void(const juce::String&)> onOpenRecentProject;
 
@@ -133,6 +136,9 @@ class MenuManager : public juce::MenuBarModel, public UndoManagerListener {
         ImportAudio = 110,
         ExportAudio,
         ExportMidi,
+        CopyMusicBrief = 120,
+        CopyAnalysisBrief,
+        CopySelectionBrief,
         RecentProjectBase = 150,  // 150-159 reserved for recent projects
         Quit = 199,
 

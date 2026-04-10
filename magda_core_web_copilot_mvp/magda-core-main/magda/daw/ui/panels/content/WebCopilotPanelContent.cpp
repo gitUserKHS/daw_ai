@@ -1,764 +1,503 @@
 #include "WebCopilotPanelContent.hpp"
 
-#include "../../../../agents/compact_executor.hpp"
-#include "../../../../agents/dsl_interpreter.hpp"
-#include "../../../project/export/ProjectBriefExporter.hpp"
 #include "../../themes/DarkTheme.hpp"
 #include "../../themes/FontManager.hpp"
 
 namespace magda::daw::ui {
 namespace {
 
-ProjectBriefScopeMode scopeModeFromId(int selectedId) {
-    switch (selectedId) {
-        case 2:
-            return ProjectBriefScopeMode::EntireProject;
-        case 3:
-            return ProjectBriefScopeMode::SelectedTrack;
-        case 4:
-            return ProjectBriefScopeMode::SelectedClip;
-        case 5:
-            return ProjectBriefScopeMode::TimeRange;
-        case 1:
-        default:
-            return ProjectBriefScopeMode::Auto;
-    }
+void setupSectionLabel(juce::Label& label, const juce::String& text) {
+    label.setText(text, juce::dontSendNotification);
+    label.setJustificationType(juce::Justification::centredLeft);
+    label.setFont(FontManager::getInstance().getUIFont(13.0f).boldened());
+    label.setColour(juce::Label::textColourId, DarkTheme::getTextColour());
 }
 
-void styleEditor(juce::TextEditor& editor, bool readOnly, bool mono = false) {
-    editor.setMultiLine(true, true);
+void setupSmallButton(juce::TextButton& button) {
+    button.setTriggeredOnMouseDown(false);
+}
+
+void setupEditor(juce::TextEditor& editor, bool readOnly) {
+    editor.setMultiLine(true);
     editor.setReturnKeyStartsNewLine(true);
     editor.setReadOnly(readOnly);
-    editor.setColour(juce::TextEditor::backgroundColourId,
-                     magda::DarkTheme::getColour(magda::DarkTheme::SURFACE));
-    editor.setColour(juce::TextEditor::outlineColourId, magda::DarkTheme::getBorderColour());
-    editor.setColour(juce::TextEditor::textColourId, magda::DarkTheme::getTextColour());
-    editor.setColour(juce::TextEditor::highlightColourId,
-                     magda::DarkTheme::getAccentColour().withAlpha(0.35f));
-    editor.setColour(juce::TextEditor::highlightedTextColourId,
-                     magda::DarkTheme::getTextColour());
-    editor.setColour(juce::CaretComponent::caretColourId, magda::DarkTheme::getAccentColour());
-    editor.setFont(mono ? magda::FontManager::getInstance().getMonoFont(12.0f)
-                        : magda::FontManager::getInstance().getUIFont(12.5f));
-    editor.setBorder(juce::BorderSize<int>(8));
+    editor.setScrollbarsShown(true);
     editor.setPopupMenuEnabled(true);
+    editor.setFont(FontManager::getInstance().getMonoFont(12.0f));
+    editor.setColour(juce::TextEditor::backgroundColourId,
+                     DarkTheme::getPanelBackgroundColour().darker(0.05f));
+    editor.setColour(juce::TextEditor::textColourId, DarkTheme::getTextColour());
+    editor.setColour(juce::TextEditor::outlineColourId, DarkTheme::getBorderColour());
+    editor.setColour(juce::TextEditor::focusedOutlineColourId, DarkTheme::getAccentColour());
 }
 
-void styleLabel(juce::Label& label, float size = 12.5f, bool secondary = false) {
-    label.setFont(magda::FontManager::getInstance().getUIFont(size));
-    label.setColour(juce::Label::textColourId,
-                    secondary ? magda::DarkTheme::getSecondaryTextColour()
-                              : magda::DarkTheme::getTextColour());
-    label.setJustificationType(juce::Justification::centredLeft);
-}
-
-void styleButton(juce::Button& button) {
-    button.setColour(juce::TextButton::buttonColourId,
-                     magda::DarkTheme::getColour(magda::DarkTheme::BUTTON_NORMAL));
-    button.setColour(juce::TextButton::buttonOnColourId,
-                     magda::DarkTheme::getColour(magda::DarkTheme::BUTTON_ACTIVE));
-    button.setColour(juce::TextButton::textColourOffId, magda::DarkTheme::getTextColour());
-    button.setColour(juce::TextButton::textColourOnId, magda::DarkTheme::getTextColour());
-}
-
-void styleCombo(juce::ComboBox& box) {
-    box.setColour(juce::ComboBox::backgroundColourId,
-                  magda::DarkTheme::getColour(magda::DarkTheme::SURFACE));
-    box.setColour(juce::ComboBox::textColourId, magda::DarkTheme::getTextColour());
-    box.setColour(juce::ComboBox::outlineColourId, magda::DarkTheme::getBorderColour());
-}
-
-juce::String promptTemplateName(int id) {
+magda::ExportScopeMode comboIdToScopeMode(int id) {
     switch (id) {
         case 2:
-            return "Continue Chords";
+            return magda::ExportScopeMode::CurrentSelection;
         case 3:
-            return "Generate Melody";
+            return magda::ExportScopeMode::SelectedTracks;
         case 4:
-            return "Generate Bassline";
+            return magda::ExportScopeMode::SelectedClips;
         case 5:
-            return "Rewrite Arrangement";
-        case 6:
-            return "Convert to Compact";
+            return magda::ExportScopeMode::SelectedBars;
         case 1:
         default:
-            return "Analyze Arrangement";
+            return magda::ExportScopeMode::EntireProject;
     }
+}
+
+juce::String suggestedExtensionForBriefId(int briefId) {
+    return briefId == 4 ? ".json" : ".txt";
+}
+
+juce::String suggestedWildcardForBriefId(int briefId) {
+    return briefId == 4 ? "*.json" : "*.txt";
 }
 
 }  // namespace
 
-class WebCopilotPanelContent::ExportTab : public juce::Component {
-  public:
-    ExportTab() {
-        styleLabel(scopeTitle_, 12.0f, true);
-        scopeTitle_.setText("Current scope", juce::dontSendNotification);
-        addAndMakeVisible(scopeTitle_);
-
-        styleLabel(scopeValue_);
-        scopeValue_.setText("No project context yet.", juce::dontSendNotification);
-        addAndMakeVisible(scopeValue_);
-
-        styleLabel(scopeModeLabel_, 12.0f, true);
-        scopeModeLabel_.setText("Export scope", juce::dontSendNotification);
-        addAndMakeVisible(scopeModeLabel_);
-
-        scopeMode_.addItem("Auto / current selection", 1);
-        scopeMode_.addItem("Entire project", 2);
-        scopeMode_.addItem("Selected track(s)", 3);
-        scopeMode_.addItem("Selected clip(s)", 4);
-        scopeMode_.addItem("Selected time range", 5);
-        scopeMode_.setSelectedId(1, juce::dontSendNotification);
-        styleCombo(scopeMode_);
-        addAndMakeVisible(scopeMode_);
-
-        styleLabel(goalLabel_, 12.0f, true);
-        goalLabel_.setText("Goal hint", juce::dontSendNotification);
-        addAndMakeVisible(goalLabel_);
-
-        styleEditor(goalEditor_, false, false);
-        goalEditor_.setText("", juce::dontSendNotification);
-        goalEditor_.setTextToShowWhenEmpty(
-            "Optional: e.g. Generate an 8-bar pre-chorus that increases tension.",
-            magda::DarkTheme::getSecondaryTextColour().withAlpha(0.7f));
-        addAndMakeVisible(goalEditor_);
-
-        styleButton(copyMusicBriefButton_);
-        copyMusicBriefButton_.setButtonText("Copy Music Brief");
-        addAndMakeVisible(copyMusicBriefButton_);
-
-        styleButton(copyAnalysisBriefButton_);
-        copyAnalysisBriefButton_.setButtonText("Copy Analysis Brief");
-        addAndMakeVisible(copyAnalysisBriefButton_);
-
-        styleButton(copySelectionBriefButton_);
-        copySelectionBriefButton_.setButtonText("Copy Selection Brief");
-        addAndMakeVisible(copySelectionBriefButton_);
-
-        styleButton(copyFullJsonButton_);
-        copyFullJsonButton_.setButtonText("Copy Full Project JSON");
-        addAndMakeVisible(copyFullJsonButton_);
-
-        styleLabel(previewLabel_, 12.0f, true);
-        previewLabel_.setText("Export preview", juce::dontSendNotification);
-        addAndMakeVisible(previewLabel_);
-
-        styleEditor(previewEditor_, true, true);
-        addAndMakeVisible(previewEditor_);
-    }
-
-    void resized() override {
-        auto area = getLocalBounds().reduced(10);
-        auto row = area.removeFromTop(18);
-        scopeTitle_.setBounds(row.removeFromLeft(90));
-        scopeValue_.setBounds(row);
-        area.removeFromTop(6);
-
-        row = area.removeFromTop(24);
-        scopeModeLabel_.setBounds(row.removeFromLeft(90));
-        scopeMode_.setBounds(row);
-        area.removeFromTop(6);
-
-        goalLabel_.setBounds(area.removeFromTop(18));
-        goalEditor_.setBounds(area.removeFromTop(60));
-        area.removeFromTop(8);
-
-        row = area.removeFromTop(28);
-        copyMusicBriefButton_.setBounds(row.removeFromLeft(row.getWidth() / 2).reduced(0, 0));
-        copyAnalysisBriefButton_.setBounds(row.reduced(6, 0));
-        area.removeFromTop(6);
-
-        row = area.removeFromTop(28);
-        copySelectionBriefButton_.setBounds(row.removeFromLeft(row.getWidth() / 2).reduced(0, 0));
-        copyFullJsonButton_.setBounds(row.reduced(6, 0));
-        area.removeFromTop(8);
-
-        previewLabel_.setBounds(area.removeFromTop(18));
-        previewEditor_.setBounds(area);
-    }
-
-    juce::Label scopeTitle_;
-    juce::Label scopeValue_;
-    juce::Label scopeModeLabel_;
-    juce::ComboBox scopeMode_;
-    juce::Label goalLabel_;
-    juce::TextEditor goalEditor_;
-    juce::TextButton copyMusicBriefButton_;
-    juce::TextButton copyAnalysisBriefButton_;
-    juce::TextButton copySelectionBriefButton_;
-    juce::TextButton copyFullJsonButton_;
-    juce::Label previewLabel_;
-    juce::TextEditor previewEditor_;
-};
-
-class WebCopilotPanelContent::PromptTab : public juce::Component {
-  public:
-    PromptTab() {
-        styleLabel(templateLabel_, 12.0f, true);
-        templateLabel_.setText("Prompt template", juce::dontSendNotification);
-        addAndMakeVisible(templateLabel_);
-
-        templateBox_.addItem("Analyze Arrangement", 1);
-        templateBox_.addItem("Continue Chords", 2);
-        templateBox_.addItem("Generate Melody", 3);
-        templateBox_.addItem("Generate Bassline", 4);
-        templateBox_.addItem("Rewrite Arrangement", 5);
-        templateBox_.addItem("Convert to Compact", 6);
-        templateBox_.setSelectedId(1, juce::dontSendNotification);
-        styleCombo(templateBox_);
-        addAndMakeVisible(templateBox_);
-
-        styleLabel(briefLabel_, 12.0f, true);
-        briefLabel_.setText("Brief source", juce::dontSendNotification);
-        addAndMakeVisible(briefLabel_);
-
-        briefBox_.addItem("Music brief", 1);
-        briefBox_.addItem("Analysis brief", 2);
-        briefBox_.addItem("Selection brief", 3);
-        briefBox_.setSelectedId(1, juce::dontSendNotification);
-        styleCombo(briefBox_);
-        addAndMakeVisible(briefBox_);
-
-        styleButton(copyPromptButton_);
-        copyPromptButton_.setButtonText("Copy Prompt Only");
-        addAndMakeVisible(copyPromptButton_);
-
-        styleButton(copyPromptAndBriefButton_);
-        copyPromptAndBriefButton_.setButtonText("Copy Prompt + Brief");
-        addAndMakeVisible(copyPromptAndBriefButton_);
-
-        styleLabel(previewLabel_, 12.0f, true);
-        previewLabel_.setText("Prompt preview", juce::dontSendNotification);
-        addAndMakeVisible(previewLabel_);
-
-        styleEditor(previewEditor_, true, true);
-        addAndMakeVisible(previewEditor_);
-    }
-
-    void resized() override {
-        auto area = getLocalBounds().reduced(10);
-        auto row = area.removeFromTop(24);
-        templateLabel_.setBounds(row.removeFromLeft(100));
-        templateBox_.setBounds(row);
-        area.removeFromTop(6);
-
-        row = area.removeFromTop(24);
-        briefLabel_.setBounds(row.removeFromLeft(100));
-        briefBox_.setBounds(row);
-        area.removeFromTop(8);
-
-        row = area.removeFromTop(28);
-        copyPromptButton_.setBounds(row.removeFromLeft(row.getWidth() / 2).reduced(0, 0));
-        copyPromptAndBriefButton_.setBounds(row.reduced(6, 0));
-        area.removeFromTop(8);
-
-        previewLabel_.setBounds(area.removeFromTop(18));
-        previewEditor_.setBounds(area);
-    }
-
-    juce::Label templateLabel_;
-    juce::ComboBox templateBox_;
-    juce::Label briefLabel_;
-    juce::ComboBox briefBox_;
-    juce::TextButton copyPromptButton_;
-    juce::TextButton copyPromptAndBriefButton_;
-    juce::Label previewLabel_;
-    juce::TextEditor previewEditor_;
-};
-
-class WebCopilotPanelContent::ImportTab : public juce::Component {
-  public:
-    ImportTab() {
-        styleLabel(inputLabel_, 12.0f, true);
-        inputLabel_.setText("Paste ChatGPT output", juce::dontSendNotification);
-        addAndMakeVisible(inputLabel_);
-
-        styleEditor(inputEditor_, false, true);
-        inputEditor_.setTextToShowWhenEmpty(
-            "Paste MAGDA_COMPACT_V1, MAGDA_IMPORT_JSON_V1, or advanced DSL here.",
-            magda::DarkTheme::getSecondaryTextColour().withAlpha(0.7f));
-        addAndMakeVisible(inputEditor_);
-
-        styleButton(detectButton_);
-        detectButton_.setButtonText("Detect");
-        addAndMakeVisible(detectButton_);
-
-        styleButton(validateButton_);
-        validateButton_.setButtonText("Validate");
-        addAndMakeVisible(validateButton_);
-
-        styleButton(previewButton_);
-        previewButton_.setButtonText("Preview");
-        addAndMakeVisible(previewButton_);
-
-        styleButton(applyButton_);
-        applyButton_.setButtonText("Apply");
-        addAndMakeVisible(applyButton_);
-
-        allowAdvancedToggle_.setButtonText("Allow destructive / raw DSL apply");
-        allowAdvancedToggle_.setColour(juce::ToggleButton::textColourId,
-                                       magda::DarkTheme::getTextColour());
-        addAndMakeVisible(allowAdvancedToggle_);
-
-        styleLabel(statusLabel_);
-        statusLabel_.setText("Idle.", juce::dontSendNotification);
-        addAndMakeVisible(statusLabel_);
-    }
-
-    void resized() override {
-        auto area = getLocalBounds().reduced(10);
-        inputLabel_.setBounds(area.removeFromTop(18));
-        inputEditor_.setBounds(area.removeFromTop(getHeight() / 2).reduced(0, 4));
-        area.removeFromTop(4);
-
-        auto row = area.removeFromTop(28);
-        auto w = row.getWidth() / 4;
-        detectButton_.setBounds(row.removeFromLeft(w).reduced(0, 0));
-        validateButton_.setBounds(row.removeFromLeft(w).reduced(6, 0));
-        previewButton_.setBounds(row.removeFromLeft(w).reduced(6, 0));
-        applyButton_.setBounds(row.reduced(6, 0));
-        area.removeFromTop(8);
-
-        allowAdvancedToggle_.setBounds(area.removeFromTop(24));
-        area.removeFromTop(6);
-        statusLabel_.setBounds(area.removeFromTop(36));
-    }
-
-    juce::Label inputLabel_;
-    juce::TextEditor inputEditor_;
-    juce::TextButton detectButton_;
-    juce::TextButton validateButton_;
-    juce::TextButton previewButton_;
-    juce::TextButton applyButton_;
-    juce::ToggleButton allowAdvancedToggle_;
-    juce::Label statusLabel_;
-};
-
-class WebCopilotPanelContent::PreviewTab : public juce::Component {
-  public:
-    PreviewTab() {
-        styleLabel(previewLabel_, 12.0f, true);
-        previewLabel_.setText("Validation and change preview", juce::dontSendNotification);
-        addAndMakeVisible(previewLabel_);
-
-        styleEditor(previewEditor_, true, true);
-        addAndMakeVisible(previewEditor_);
-    }
-
-    void resized() override {
-        auto area = getLocalBounds().reduced(10);
-        previewLabel_.setBounds(area.removeFromTop(18));
-        area.removeFromTop(6);
-        previewEditor_.setBounds(area);
-    }
-
-    juce::Label previewLabel_;
-    juce::TextEditor previewEditor_;
-};
-
 WebCopilotPanelContent::WebCopilotPanelContent() {
     setName("Web Copilot");
 
-    tabs_ = std::make_unique<juce::TabbedComponent>(juce::TabbedButtonBar::TabsAtTop);
-    tabs_->setTabBarDepth(28);
-    addAndMakeVisible(*tabs_);
+    setupSectionLabel(exportLabel_, "Export");
+    setupSectionLabel(promptLabel_, "Prompt");
+    setupSectionLabel(importLabel_, "Import");
+    setupSectionLabel(promptPreviewLabel_, "Prompt Preview");
+    setupSectionLabel(previewLabel_, "Preview / Result");
 
-    exportTab_ = std::make_unique<ExportTab>();
-    promptTab_ = std::make_unique<PromptTab>();
-    importTab_ = std::make_unique<ImportTab>();
-    previewTab_ = std::make_unique<PreviewTab>();
-
-    tabs_->addTab("Export", magda::DarkTheme::getColour(magda::DarkTheme::PANEL_BACKGROUND),
-                  exportTab_.get(), false);
-    tabs_->addTab("Prompt", magda::DarkTheme::getColour(magda::DarkTheme::PANEL_BACKGROUND),
-                  promptTab_.get(), false);
-    tabs_->addTab("Import", magda::DarkTheme::getColour(magda::DarkTheme::PANEL_BACKGROUND),
-                  importTab_.get(), false);
-    tabs_->addTab("Preview", magda::DarkTheme::getColour(magda::DarkTheme::PANEL_BACKGROUND),
-                  previewTab_.get(), false);
-
-    exportTab_->copyMusicBriefButton_.onClick = [this]() {
-        exportPreviewMode_ = ExportPreviewMode::MusicBrief;
-        refreshExportPreview(true);
-    };
-    exportTab_->copyAnalysisBriefButton_.onClick = [this]() {
-        exportPreviewMode_ = ExportPreviewMode::AnalysisBrief;
-        refreshExportPreview(true);
-    };
-    exportTab_->copySelectionBriefButton_.onClick = [this]() {
-        exportPreviewMode_ = ExportPreviewMode::SelectionBrief;
-        refreshExportPreview(true);
-    };
-    exportTab_->copyFullJsonButton_.onClick = [this]() {
-        exportPreviewMode_ = ExportPreviewMode::FullProjectJson;
-        refreshExportPreview(true);
-    };
-    exportTab_->scopeMode_.onChange = [this]() {
-        refreshScopeLabel();
-        refreshExportPreview(false);
-        generatePromptPreview();
-    };
-    exportTab_->goalEditor_.onTextChange = [this]() {
-        refreshExportPreview(false);
-        generatePromptPreview();
+    briefTypeBox_.addItem("Music Brief", 1);
+    briefTypeBox_.addItem("Analysis Brief", 2);
+    briefTypeBox_.addItem("Selection Brief", 3);
+    briefTypeBox_.addItem("Full Project JSON", 4);
+    briefTypeBox_.setSelectedId(1, juce::dontSendNotification);
+    briefTypeBox_.onChange = [this]() {
+        refreshExportPreview();
     };
 
-    promptTab_->templateBox_.onChange = [this]() { generatePromptPreview(); };
-    promptTab_->briefBox_.onChange = [this]() { generatePromptPreview(); };
-    promptTab_->copyPromptButton_.onClick = [this]() {
-        auto prompt = buildPromptFromCurrentSettings(false);
-        juce::SystemClipboard::copyTextToClipboard(prompt);
-        lastPromptText_ = prompt;
-        promptTab_->previewEditor_.setText(prompt, juce::dontSendNotification);
-    };
-    promptTab_->copyPromptAndBriefButton_.onClick = [this]() {
-        auto prompt = buildPromptFromCurrentSettings(true);
-        juce::SystemClipboard::copyTextToClipboard(prompt);
-        lastPromptText_ = prompt;
-        promptTab_->previewEditor_.setText(prompt, juce::dontSendNotification);
+    scopeBox_.addItem("Entire Project", 1);
+    scopeBox_.addItem("Current Selection", 2);
+    scopeBox_.addItem("Selected Tracks", 3);
+    scopeBox_.addItem("Selected Clips", 4);
+    scopeBox_.addItem("Selected Bars", 5);
+    scopeBox_.setSelectedId(1, juce::dontSendNotification);
+    scopeBox_.onChange = [this]() {
+        refreshExportPreview();
     };
 
-    importTab_->detectButton_.onClick = [this]() { validateImport(false); };
-    importTab_->validateButton_.onClick = [this]() { validateImport(false); };
-    importTab_->previewButton_.onClick = [this]() { validateImport(true); };
-    importTab_->applyButton_.onClick = [this]() { applyImport(); };
+    const auto promptNames = magda::PromptTemplateGenerator::getTemplateNames();
+    for (int i = 0; i < promptNames.size(); ++i)
+        promptTypeBox_.addItem(promptNames[i], i + 1);
+    promptTypeBox_.setSelectedId(1, juce::dontSendNotification);
+    promptTypeBox_.onChange = [this]() {
+        refreshPromptPreview();
+    };
 
-    SelectionManager::getInstance().addListener(this);
-    ProjectManager::getInstance().addListener(this);
+    selectionOnlyToggle_.setButtonText("Auto use selection");
+    selectionOnlyToggle_.setToggleState(false, juce::dontSendNotification);
+    selectionOnlyToggle_.onClick = [this]() {
+        refreshExportPreview();
+    };
 
-    refreshScopeLabel();
-    refreshExportPreview(false);
-    generatePromptPreview();
-    updatePreviewEditor();
+    allowDestructiveToggle_.setButtonText("Allow destructive apply");
+    overwriteExistingToggle_.setButtonText("Overwrite overlapping clips");
+
+    refreshButton_.setButtonText("Refresh");
+    copyBriefButton_.setButtonText("Copy Brief");
+    saveExportButton_.setButtonText("Save Export");
+    copyPromptButton_.setButtonText("Copy Prompt");
+    copyPromptWithBriefButton_.setButtonText("Copy Prompt + Brief");
+    detectFormatButton_.setButtonText("Detect Format");
+    validateImportButton_.setButtonText("Validate");
+    applyImportButton_.setButtonText("Apply");
+
+    for (auto* button : {&refreshButton_, &copyBriefButton_, &saveExportButton_,
+                         &copyPromptButton_, &copyPromptWithBriefButton_,
+                         &detectFormatButton_, &validateImportButton_,
+                         &applyImportButton_}) {
+        setupSmallButton(*button);
+        addAndMakeVisible(*button);
+    }
+
+    refreshButton_.onClick = [this]() {
+        refreshExportPreview();
+    };
+    copyBriefButton_.onClick = [this]() {
+        auto text = buildCurrentBrief();
+        juce::SystemClipboard::copyTextToClipboard(text);
+        setStatus("Brief copied to clipboard.", DarkTheme::getAccentColour());
+    };
+    saveExportButton_.onClick = [this]() {
+        saveCurrentExportToFile();
+    };
+    copyPromptButton_.onClick = [this]() {
+        auto text = buildCurrentPrompt(false);
+        juce::SystemClipboard::copyTextToClipboard(text);
+        setStatus("Prompt copied to clipboard.", DarkTheme::getAccentColour());
+    };
+    copyPromptWithBriefButton_.onClick = [this]() {
+        auto text = buildCurrentPrompt(true);
+        juce::SystemClipboard::copyTextToClipboard(text);
+        setStatus("Prompt + brief copied to clipboard.", DarkTheme::getAccentColour());
+    };
+    detectFormatButton_.onClick = [this]() {
+        detectImportFormat();
+    };
+    validateImportButton_.onClick = [this]() {
+        validateImport();
+    };
+    applyImportButton_.onClick = [this]() {
+        applyImport();
+    };
+    applyImportButton_.setEnabled(false);
+
+    goalEditor_.setMultiLine(false);
+    goalEditor_.setReturnKeyStartsNewLine(false);
+    goalEditor_.setFont(FontManager::getInstance().getUIFont(12.0f));
+    goalEditor_.setTextToShowWhenEmpty(
+        "Optional goal hint (e.g. Generate an 8-bar pre-chorus)",
+        DarkTheme::getSecondaryTextColour());
+    goalEditor_.onTextChange = [this]() {
+        refreshExportPreview();
+    };
+
+    setupEditor(exportPreviewEditor_, true);
+    setupEditor(promptPreviewEditor_, true);
+    setupEditor(importEditor_, false);
+    setupEditor(previewEditor_, true);
+    importEditor_.setTextToShowWhenEmpty(
+        "Paste ChatGPT output here. Recommended: MAGDA_COMPACT_V1 or MAGDA_IMPORT_JSON_V1",
+        DarkTheme::getSecondaryTextColour());
+
+    statusLabel_.setJustificationType(juce::Justification::centredLeft);
+    statusLabel_.setFont(FontManager::getInstance().getUIFont(12.0f));
+    statusLabel_.setColour(juce::Label::textColourId, DarkTheme::getSecondaryTextColour());
+
+    for (auto* component : {static_cast<juce::Component*>(&exportLabel_),
+                            static_cast<juce::Component*>(&promptLabel_),
+                            static_cast<juce::Component*>(&importLabel_),
+                            static_cast<juce::Component*>(&promptPreviewLabel_),
+                            static_cast<juce::Component*>(&previewLabel_),
+                            static_cast<juce::Component*>(&statusLabel_),
+                            static_cast<juce::Component*>(&briefTypeBox_),
+                            static_cast<juce::Component*>(&scopeBox_),
+                            static_cast<juce::Component*>(&promptTypeBox_),
+                            static_cast<juce::Component*>(&selectionOnlyToggle_),
+                            static_cast<juce::Component*>(&allowDestructiveToggle_),
+                            static_cast<juce::Component*>(&overwriteExistingToggle_),
+                            static_cast<juce::Component*>(&goalEditor_),
+                            static_cast<juce::Component*>(&exportPreviewEditor_),
+                            static_cast<juce::Component*>(&promptPreviewEditor_),
+                            static_cast<juce::Component*>(&importEditor_),
+                            static_cast<juce::Component*>(&previewEditor_)}) {
+        addAndMakeVisible(*component);
+    }
+
+    magda::SelectionManager::getInstance().addListener(this);
+    magda::ProjectManager::getInstance().addListener(this);
+
+    refreshExportPreview();
+    setStatus("Ready for ChatGPT Plus export/import workflow.",
+              DarkTheme::getSecondaryTextColour());
 }
 
 WebCopilotPanelContent::~WebCopilotPanelContent() {
-    ProjectManager::getInstance().removeListener(this);
-    SelectionManager::getInstance().removeListener(this);
+    magda::SelectionManager::getInstance().removeListener(this);
+    magda::ProjectManager::getInstance().removeListener(this);
 }
 
 void WebCopilotPanelContent::paint(juce::Graphics& g) {
-    g.fillAll(magda::DarkTheme::getPanelBackgroundColour());
+    g.fillAll(DarkTheme::getPanelBackgroundColour());
+    g.setColour(DarkTheme::getBorderColour());
+    g.drawRect(getLocalBounds());
 }
 
 void WebCopilotPanelContent::resized() {
-    if (tabs_)
-        tabs_->setBounds(getLocalBounds());
+    auto area = getLocalBounds().reduced(8);
+
+    auto exportRow = area.removeFromTop(26);
+    exportLabel_.setBounds(exportRow.removeFromLeft(56));
+    briefTypeBox_.setBounds(exportRow.removeFromLeft(150));
+    scopeBox_.setBounds(exportRow.removeFromLeft(145));
+    refreshButton_.setBounds(exportRow.removeFromLeft(80).reduced(2, 0));
+    copyBriefButton_.setBounds(exportRow.removeFromLeft(95).reduced(2, 0));
+    saveExportButton_.setBounds(exportRow.removeFromLeft(100).reduced(2, 0));
+
+    auto goalRow = area.removeFromTop(26);
+    selectionOnlyToggle_.setBounds(goalRow.removeFromLeft(160));
+    goalEditor_.setBounds(goalRow);
+    area.removeFromTop(4);
+
+    auto exportArea = area.removeFromTop(juce::jmax(110, getHeight() / 5));
+    exportPreviewEditor_.setBounds(exportArea);
+    area.removeFromTop(8);
+
+    auto promptRow = area.removeFromTop(26);
+    promptLabel_.setBounds(promptRow.removeFromLeft(56));
+    promptTypeBox_.setBounds(promptRow.removeFromLeft(220));
+    copyPromptButton_.setBounds(promptRow.removeFromLeft(95).reduced(2, 0));
+    copyPromptWithBriefButton_.setBounds(promptRow.removeFromLeft(130).reduced(2, 0));
+    area.removeFromTop(4);
+
+    auto promptPreviewLabelRow = area.removeFromTop(22);
+    promptPreviewLabel_.setBounds(promptPreviewLabelRow);
+    area.removeFromTop(4);
+
+    auto promptPreviewArea = area.removeFromTop(juce::jmax(120, getHeight() / 5));
+    promptPreviewEditor_.setBounds(promptPreviewArea);
+    area.removeFromTop(8);
+
+    auto importLabelRow = area.removeFromTop(22);
+    importLabel_.setBounds(importLabelRow.removeFromLeft(56));
+    previewLabel_.setBounds(importLabelRow);
+    area.removeFromTop(4);
+
+    auto lowerArea = area.removeFromTop(juce::jmax(160, getHeight() / 4));
+    auto importBounds = lowerArea.removeFromLeft(lowerArea.getWidth() / 2);
+    importEditor_.setBounds(importBounds.reduced(0, 0));
+    previewEditor_.setBounds(lowerArea.reduced(4, 0));
+    area.removeFromTop(8);
+
+    auto bottomRow = area.removeFromTop(26);
+    detectFormatButton_.setBounds(bottomRow.removeFromLeft(95).reduced(2, 0));
+    validateImportButton_.setBounds(bottomRow.removeFromLeft(80).reduced(2, 0));
+    applyImportButton_.setBounds(bottomRow.removeFromLeft(80).reduced(2, 0));
+    overwriteExistingToggle_.setBounds(bottomRow.removeFromLeft(190));
+    allowDestructiveToggle_.setBounds(bottomRow.removeFromLeft(170));
+    statusLabel_.setBounds(bottomRow);
 }
 
 void WebCopilotPanelContent::onActivated() {
-    refreshScopeLabel();
-    refreshExportPreview(false);
-    generatePromptPreview();
+    refreshExportPreview();
 }
 
-void WebCopilotPanelContent::onDeactivated() {}
-
-void WebCopilotPanelContent::selectionTypeChanged(magda::SelectionType /*newType*/) {
-    refreshScopeLabel();
-    refreshExportPreview(false);
-    generatePromptPreview();
+void WebCopilotPanelContent::projectOpened([[maybe_unused]] const magda::ProjectInfo& info) {
+    refreshExportPreview();
 }
 
-void WebCopilotPanelContent::trackSelectionChanged(magda::TrackId /*trackId*/) {
-    refreshScopeLabel();
-    refreshExportPreview(false);
-    generatePromptPreview();
-}
-
-void WebCopilotPanelContent::clipSelectionChanged(magda::ClipId /*clipId*/) {
-    refreshScopeLabel();
-    refreshExportPreview(false);
-    generatePromptPreview();
-}
-
-void WebCopilotPanelContent::projectOpened(const magda::ProjectInfo& /*info*/) {
-    refreshScopeLabel();
-    refreshExportPreview(false);
-    generatePromptPreview();
+void WebCopilotPanelContent::projectSaved([[maybe_unused]] const magda::ProjectInfo& info) {
+    refreshExportPreview();
 }
 
 void WebCopilotPanelContent::projectClosed() {
-    refreshScopeLabel();
-    lastBriefText_.clear();
-    lastPromptText_.clear();
-    lastPreview_ = {};
-    refreshExportPreview(false);
-    generatePromptPreview();
-    updatePreviewEditor();
+    refreshExportPreview();
 }
 
-juce::String WebCopilotPanelContent::currentScopeDescription() const {
-    auto& projectManager = ProjectManager::getInstance();
-    auto& selection = SelectionManager::getInstance();
-    juce::StringArray parts;
+void WebCopilotPanelContent::selectionTypeChanged([[maybe_unused]] magda::SelectionType newType) {
+    if (shouldAutoRefreshFromSelection())
+        refreshExportPreview();
+}
 
-    if (projectManager.hasOpenProject())
-        parts.add("Project: " + projectManager.getProjectName());
-    else
-        parts.add("No project open");
+void WebCopilotPanelContent::trackSelectionChanged([[maybe_unused]] magda::TrackId trackId) {
+    if (shouldAutoRefreshFromSelection())
+        refreshExportPreview();
+}
 
-    if (selection.hasTimeRangeSelection()) {
-        const auto& range = selection.getTimeRangeSelection();
-        parts.add("Time range selected across " + juce::String(static_cast<int>(range.trackIds.size())) +
-                  " track(s)");
-    } else if (selection.getSelectedClipCount() > 1) {
-        parts.add(juce::String(static_cast<int>(selection.getSelectedClipCount())) +
-                  " clips selected");
-    } else if (selection.getSelectedClip() != INVALID_CLIP_ID) {
-        parts.add("One clip selected");
-    } else if (selection.getSelectedTrackCount() > 1) {
-        parts.add(juce::String(static_cast<int>(selection.getSelectedTrackCount())) +
-                  " tracks selected");
-    } else if (selection.getSelectedTrack() != INVALID_TRACK_ID) {
-        parts.add("One track selected");
-    } else {
-        parts.add("Using whole-project context");
+void WebCopilotPanelContent::clipSelectionChanged([[maybe_unused]] magda::ClipId clipId) {
+    if (shouldAutoRefreshFromSelection())
+        refreshExportPreview();
+}
+
+void WebCopilotPanelContent::timeRangeSelectionChanged(
+    [[maybe_unused]] const magda::TimeRangeSelection& selection) {
+    if (shouldAutoRefreshFromSelection())
+        refreshExportPreview();
+}
+
+magda::ExportScopeMode WebCopilotPanelContent::currentScopeMode() const {
+    if (briefTypeBox_.getSelectedId() == 3)
+        return magda::ExportScopeMode::CurrentSelection;
+
+    auto scopeMode = comboIdToScopeMode(scopeBox_.getSelectedId());
+    if (selectionOnlyToggle_.getToggleState() &&
+        scopeMode == magda::ExportScopeMode::EntireProject) {
+        scopeMode = magda::ExportScopeMode::CurrentSelection;
     }
-
-    return parts.joinIntoString(" | ");
+    return scopeMode;
 }
 
-void WebCopilotPanelContent::refreshScopeLabel() {
-    if (exportTab_)
-        exportTab_->scopeValue_.setText(currentScopeDescription(), juce::dontSendNotification);
+bool WebCopilotPanelContent::shouldAutoRefreshFromSelection() const {
+    return currentScopeMode() != magda::ExportScopeMode::EntireProject;
 }
 
-juce::String WebCopilotPanelContent::buildExportPayload(ExportPreviewMode mode) const {
-    if (!ProjectManager::getInstance().hasOpenProject())
-        return {};
+juce::String WebCopilotPanelContent::buildCurrentBrief() const {
+    magda::ExportOptions options;
+    options.goalHint = goalEditor_.getText().trim();
+    options.selectionOnly = currentScopeMode() != magda::ExportScopeMode::EntireProject;
+    options.includeClipDetails = true;
+    options.scopeMode = currentScopeMode();
 
-    ProjectBriefExportOptions options;
-    options.scopeMode = scopeModeFromId(exportTab_->scopeMode_.getSelectedId());
-    options.goalHint = exportTab_->goalEditor_.getText().trim();
-
-    switch (mode) {
-        case ExportPreviewMode::MusicBrief:
-            return ProjectBriefExporter::exportMusicBrief(options);
-        case ExportPreviewMode::AnalysisBrief:
-            return ProjectBriefExporter::exportAnalysisBrief(options);
-        case ExportPreviewMode::SelectionBrief:
-            return ProjectBriefExporter::exportSelectionBrief(options);
-        case ExportPreviewMode::FullProjectJson:
-            return ProjectBriefExporter::exportFullProjectJson();
-    }
-
-    return {};
-}
-
-void WebCopilotPanelContent::refreshExportPreview(bool copyToClipboard) {
-    auto exportText = buildExportPayload(exportPreviewMode_);
-    auto canCopy = exportText.isNotEmpty();
-    if (!canCopy)
-        exportText = "Open or create a project to preview web copilot exports.";
-
-    lastBriefText_ = exportText;
-    exportTab_->previewEditor_.setText(exportText, juce::dontSendNotification);
-    if (copyToClipboard && canCopy)
-        juce::SystemClipboard::copyTextToClipboard(exportText);
-}
-
-juce::String WebCopilotPanelContent::buildPromptFromCurrentSettings(bool includeBrief) const {
-    auto templateId = promptTab_->templateBox_.getSelectedId();
-    auto briefChoice = promptTab_->briefBox_.getSelectedId();
-
-    juce::String briefText;
-
-    switch (briefChoice) {
+    switch (briefTypeBox_.getSelectedId()) {
         case 2:
-            briefText = buildExportPayload(ExportPreviewMode::AnalysisBrief);
-            break;
+            return magda::ProjectBriefExporter::exportAnalysisBrief(options);
         case 3:
-            briefText = buildExportPayload(ExportPreviewMode::SelectionBrief);
-            break;
-        case 1:
-        default:
-            briefText = buildExportPayload(ExportPreviewMode::MusicBrief);
-            break;
-    }
-    if (briefText.isEmpty())
-        briefText = "Open or create a project to generate a matching brief.";
-
-    juce::String prompt;
-    switch (templateId) {
-        case 2:
-            prompt =
-                "Read the project brief and continue the harmonic idea.\n"
-                "Output strictly in MAGDA_COMPACT_V1 format.\n"
-                "Do not explain your reasoning.\n"
-                "Generate 4 to 8 bars of chord material that fits the existing style.\n"
-                "Preserve the current genre and groove.\n"
-                "Use TRACK/CLIP/CHORD lines only when possible.";
-            break;
-        case 3:
-            prompt =
-                "Read the project brief and write a playable melody that fits the context.\n"
-                "Output strictly in MAGDA_COMPACT_V1 format.\n"
-                "No explanation, no markdown, no commentary.\n"
-                "Prefer NOTE lines, with a CLIP line before them if needed.\n"
-                "Keep the melody singable and rhythmically clear.";
-            break;
+            return magda::ProjectBriefExporter::exportSelectionBrief(options);
         case 4:
-            prompt =
-                "Read the project brief and generate a supportive bassline.\n"
-                "Output strictly in MAGDA_COMPACT_V1 format.\n"
-                "No explanation.\n"
-                "Prefer NOTE lines targeting the bass track.\n"
-                "Lock to the existing chords and groove.";
-            break;
-        case 5:
-            prompt =
-                "Analyze the current arrangement and suggest a stronger structure.\n"
-                "Output strictly in MAGDA_COMPACT_V1 format if you propose executable changes.\n"
-                "If analysis is needed first, put the analysis first, then a second code block in MAGDA_COMPACT_V1.\n"
-                "Avoid destructive edits unless they are clearly labeled.";
-            break;
-        case 6:
-            prompt =
-                "Convert the requested musical idea into MAGDA_COMPACT_V1.\n"
-                "Rules:\n"
-                "- Start with MAGDA_COMPACT_V1\n"
-                "- Use TRACK, CLIP, CHORD, NOTE, FX, SET, ARP only\n"
-                "- No markdown fences\n"
-                "- No explanation text\n"
-                "- Reference tracks using TRACK \"Name\" or @Name syntax only when necessary";
-            break;
+            return magda::ProjectBriefExporter::exportFullProjectJson();
         case 1:
         default:
-            prompt =
-                "Analyze the arrangement in the brief below.\n"
-                "Focus on section density, missing musical roles, weak transitions, and opportunities for variation.\n"
-                "Write concise bullet points.\n"
-                "Do not output executable commands unless I ask for them afterwards.";
-            break;
-    }
-
-    if (includeBrief) {
-        prompt << "\n\nProject brief:\n" << briefText;
-    }
-    return prompt;
-}
-
-void WebCopilotPanelContent::generatePromptPreview() {
-    auto prompt = buildPromptFromCurrentSettings(false);
-    lastPromptText_ = prompt;
-    promptTab_->previewEditor_.setText(prompt, juce::dontSendNotification);
-}
-
-void WebCopilotPanelContent::setImportStatus(const juce::String& text, juce::Colour colour) {
-    importTab_->statusLabel_.setText(text, juce::dontSendNotification);
-    importTab_->statusLabel_.setColour(juce::Label::textColourId, colour);
-}
-
-void WebCopilotPanelContent::validateImport(bool switchToPreviewTab) {
-    lastPreview_ = parser_.parse(importTab_->inputEditor_.getText());
-    updatePreviewEditor();
-
-    if (lastPreview_.valid) {
-        juce::String status = "Detected " + lastPreview_.detectedFormatName;
-        if (lastPreview_.warning.isNotEmpty())
-            status << " - " << lastPreview_.warning;
-        setImportStatus(status, magda::DarkTheme::getColour(magda::DarkTheme::STATUS_SUCCESS));
-        if (switchToPreviewTab && tabs_)
-            tabs_->setCurrentTabIndex(3);
-    } else {
-        auto message = lastPreview_.error.isNotEmpty() ? lastPreview_.error : "Import payload is invalid.";
-        setImportStatus(message, magda::DarkTheme::getColour(magda::DarkTheme::STATUS_ERROR));
-        if (switchToPreviewTab && tabs_)
-            tabs_->setCurrentTabIndex(3);
+            return magda::ProjectBriefExporter::exportMusicBrief(options);
     }
 }
 
-void WebCopilotPanelContent::updatePreviewEditor() {
+juce::String WebCopilotPanelContent::buildCurrentPrompt(bool includeBrief) const {
+    auto promptName = promptTypeBox_.getText();
+    if (includeBrief)
+        return magda::PromptTemplateGenerator::createPrompt(promptName, buildCurrentBrief());
+    return magda::PromptTemplateGenerator::createPrompt(promptName);
+}
+
+void WebCopilotPanelContent::refreshExportPreview() {
+    exportPreviewEditor_.setText(buildCurrentBrief(), false);
+    refreshPromptPreview();
+}
+
+void WebCopilotPanelContent::refreshPromptPreview() {
+    promptPreviewEditor_.setText(buildCurrentPrompt(true), false);
+}
+
+juce::String WebCopilotPanelContent::renderImportPreviewText(
+    const magda::ImportPreview& preview) const {
     juce::StringArray lines;
-    if (!lastPreview_.detectedFormatName.isEmpty())
-        lines.add("Format: " + lastPreview_.detectedFormatName);
-    if (lastPreview_.error.isNotEmpty())
-        lines.add("Error: " + lastPreview_.error);
-    if (lastPreview_.warning.isNotEmpty())
-        lines.add("Warning: " + lastPreview_.warning);
-    if (lastPreview_.valid) {
-        lines.add("Summary:");
-        if (lastPreview_.trackCreates > 0)
-            lines.add("- Tracks to create: " + juce::String(lastPreview_.trackCreates));
-        if (lastPreview_.clipCreates > 0)
-            lines.add("- Clips to create: " + juce::String(lastPreview_.clipCreates));
-        if (lastPreview_.chordAdds > 0)
-            lines.add("- Chords to add: " + juce::String(lastPreview_.chordAdds));
-        if (lastPreview_.noteAdds > 0)
-            lines.add("- Notes to add: " + juce::String(lastPreview_.noteAdds));
-        if (lastPreview_.fxAdds > 0)
-            lines.add("- FX to add: " + juce::String(lastPreview_.fxAdds));
-        if (lastPreview_.destructive)
-            lines.add("- Contains destructive or advanced operations.");
-        lines.add(juce::String());
-        lines.addArray(lastPreview_.summaryLines);
+    lines.add("Format: " + preview.formatName);
+    lines.add("Valid: " + juce::String(preview.valid ? "yes" : "no"));
+    lines.add("Destructive: " + juce::String(preview.destructive ? "yes" : "no"));
+
+    if (!preview.targetTracks.isEmpty())
+        lines.add("Target tracks: " + preview.targetTracks.joinIntoString(", "));
+
+    if (preview.valid) {
+        lines.add("Summary: "
+                  + juce::String(preview.trackCreates) + " track create(s), "
+                  + juce::String(preview.clipCreates) + " clip create(s), "
+                  + juce::String(preview.noteAdds) + " note(s), "
+                  + juce::String(preview.chordAdds) + " chord(s), "
+                  + juce::String(preview.arpAdds) + " arp(s), "
+                  + juce::String(preview.fxAdds) + " FX add(s)");
     }
 
-    auto previewText = lines.joinIntoString("\n");
-    if (previewText.isEmpty())
-        previewText = "Validate some pasted output to see a preview here.";
-    previewTab_->previewEditor_.setText(previewText, juce::dontSendNotification);
+    if (!preview.error.isEmpty()) {
+        lines.add("");
+        lines.add("Error:");
+        lines.add(preview.error);
+    }
+
+    if (!preview.actions.isEmpty()) {
+        lines.add("");
+        lines.add("Planned actions:");
+        for (const auto& action : preview.actions)
+            lines.add("- " + action);
+    }
+
+    if (!preview.warnings.isEmpty()) {
+        lines.add("");
+        lines.add("Warnings:");
+        for (const auto& warning : preview.warnings)
+            lines.add("- " + warning);
+    }
+
+    return lines.joinIntoString("\n");
+}
+
+void WebCopilotPanelContent::validateImport() {
+    lastPreview_ = importParser_.parse(importEditor_.getText());
+    previewEditor_.setText(renderImportPreviewText(lastPreview_), false);
+    applyImportButton_.setEnabled(lastPreview_.valid);
+
+    if (lastPreview_.valid) {
+        auto status = "Import parsed successfully as " + lastPreview_.formatName + ".";
+        if (lastPreview_.warnings.isEmpty())
+            setStatus(status, DarkTheme::getAccentColour());
+        else
+            setStatus(status + " Review warnings before applying.", juce::Colours::orange);
+    } else {
+        setStatus(lastPreview_.error.isNotEmpty() ? lastPreview_.error
+                                                  : "Import validation failed.",
+                  juce::Colours::salmon);
+    }
 }
 
 void WebCopilotPanelContent::applyImport() {
-    validateImport(false);
+    if (!lastPreview_.valid)
+        validateImport();
+
     if (!lastPreview_.valid)
         return;
 
-    if ((lastPreview_.destructive || lastPreview_.format == WebCopilotFormat::MagdaDslV1) &&
-        !importTab_->allowAdvancedToggle_.getToggleState()) {
-        setImportStatus("Enable 'Allow destructive / raw DSL apply' before applying this payload.",
-                        magda::DarkTheme::getColour(magda::DarkTheme::STATUS_WARNING));
+    if (lastPreview_.destructive && !allowDestructiveToggle_.getToggleState()) {
+        setStatus("Import marked destructive. Enable 'Allow destructive apply' first.",
+                  juce::Colours::orange);
         return;
     }
 
-    if (lastPreview_.format == WebCopilotFormat::MagdaDslV1) {
-        magda::dsl::Interpreter interpreter;
-        if (!interpreter.execute(lastPreview_.rawDsl.toRawUTF8())) {
-            setImportStatus("DSL execution failed: " + juce::String(interpreter.getError()),
-                            magda::DarkTheme::getColour(magda::DarkTheme::STATUS_ERROR));
-            previewTab_->previewEditor_.setText(
-                previewTab_->previewEditor_.getText() + "\n\nExecution error:\n" +
-                    juce::String(interpreter.getError()),
-                juce::dontSendNotification);
-            if (tabs_)
-                tabs_->setCurrentTabIndex(3);
+    juce::String results;
+    magda::WebCopilotApplyOptions options;
+    options.overwriteExistingClips = overwriteExistingToggle_.getToggleState();
+
+    const bool ok = importParser_.apply(lastPreview_, results, options);
+
+    juce::String combinedPreview = renderImportPreviewText(lastPreview_);
+    if (results.isNotEmpty())
+        combinedPreview << "\n\nApply results:\n" << results;
+    previewEditor_.setText(combinedPreview, false);
+
+    if (ok) {
+        setStatus("Import applied successfully.", DarkTheme::getAccentColour());
+        refreshExportPreview();
+        validateImport();
+    } else {
+        setStatus(results.isNotEmpty() ? results : "Failed to apply import.",
+                  juce::Colours::salmon);
+    }
+}
+
+void WebCopilotPanelContent::detectImportFormat() {
+    auto detected = magda::WebCopilotImportParser::detectFormatName(importEditor_.getText());
+    if (detected.isEmpty() || detected == "UNKNOWN") {
+        setStatus("Could not detect a supported import format.", juce::Colours::orange);
+        return;
+    }
+
+    setStatus("Detected format: " + detected, DarkTheme::getAccentColour());
+}
+
+void WebCopilotPanelContent::saveCurrentExportToFile() {
+    const auto extension = suggestedExtensionForBriefId(briefTypeBox_.getSelectedId());
+    const auto wildcard = suggestedWildcardForBriefId(briefTypeBox_.getSelectedId());
+    const auto baseName = briefTypeBox_.getText().toLowerCase().replaceCharacter(' ', '_');
+
+    auto startDir = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
+                        .getChildFile("magda_" + baseName + extension);
+
+    saveChooser_ = std::make_unique<juce::FileChooser>("Save Web Copilot export", startDir,
+                                                       wildcard, true);
+
+    auto flags = juce::FileBrowserComponent::saveMode |
+                 juce::FileBrowserComponent::canSelectFiles |
+                 juce::FileBrowserComponent::warnAboutOverwriting;
+
+    saveChooser_->launchAsync(flags, [this, extension](const juce::FileChooser& chooser) {
+        auto file = chooser.getResult();
+        saveChooser_.reset();
+
+        if (file == juce::File())
             return;
-        }
 
-        setImportStatus("DSL applied successfully.",
-                        magda::DarkTheme::getColour(magda::DarkTheme::STATUS_SUCCESS));
-        previewTab_->previewEditor_.setText(previewTab_->previewEditor_.getText() +
-                                                "\n\nExecution results:\n" +
-                                                interpreter.getResults(),
-                                            juce::dontSendNotification);
-        if (tabs_)
-            tabs_->setCurrentTabIndex(3);
-        return;
-    }
+        if (!file.hasFileExtension(extension))
+            file = file.withFileExtension(extension);
 
-    CompactExecutor executor;
-    if (!executor.execute(lastPreview_.instructions)) {
-        setImportStatus("Apply failed: " + executor.getError(),
-                        magda::DarkTheme::getColour(magda::DarkTheme::STATUS_ERROR));
-        previewTab_->previewEditor_.setText(previewTab_->previewEditor_.getText() +
-                                                "\n\nExecution results:\n" +
-                                                executor.getResults(),
-                                            juce::dontSendNotification);
-        if (tabs_)
-            tabs_->setCurrentTabIndex(3);
-        return;
-    }
+        auto text = buildCurrentBrief();
+        const bool ok = file.replaceWithText(text);
+        if (ok)
+            setStatus("Export saved to " + file.getFileName(), DarkTheme::getAccentColour());
+        else
+            setStatus("Could not save export file.", juce::Colours::salmon);
+    });
+}
 
-    setImportStatus("Import applied successfully.",
-                    magda::DarkTheme::getColour(magda::DarkTheme::STATUS_SUCCESS));
-    previewTab_->previewEditor_.setText(previewTab_->previewEditor_.getText() +
-                                            "\n\nExecution results:\n" +
-                                            executor.getResults(),
-                                        juce::dontSendNotification);
-    if (tabs_)
-        tabs_->setCurrentTabIndex(3);
+void WebCopilotPanelContent::setStatus(const juce::String& text, juce::Colour colour) {
+    statusLabel_.setText(text, juce::dontSendNotification);
+    statusLabel_.setColour(juce::Label::textColourId, colour);
 }
 
 }  // namespace magda::daw::ui

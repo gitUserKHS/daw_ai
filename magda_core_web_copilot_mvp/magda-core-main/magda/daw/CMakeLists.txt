@@ -257,6 +257,7 @@ set(DAW_CORE_SOURCES
     project/serialization/AutomationModSerializer.cpp
     project/export/ProjectSummaryAnalyzer.cpp
     project/export/ProjectBriefExporter.cpp
+    project/export/PromptTemplateGenerator.cpp
     project/import/WebCopilotImportParser.cpp
     project/ProjectManager.cpp
     # Preset management
@@ -667,6 +668,7 @@ set(DAW_HEADERS
     project/ProjectManager.hpp
     project/export/ProjectSummaryAnalyzer.hpp
     project/export/ProjectBriefExporter.hpp
+    project/export/PromptTemplateGenerator.hpp
     project/import/WebCopilotImportParser.hpp
     # Preset management
     core/PresetManager.hpp

@@ -1,808 +1,1101 @@
 #include "WebCopilotImportParser.hpp"
 
-#include <algorithm>
+#include <unordered_set>
+
+#include "../../../agents/compact_executor.hpp"
+#include "../../../agents/dsl_interpreter.hpp"
+#include "../../core/ClipManager.hpp"
+#include "../../core/SelectionManager.hpp"
+#include "../../core/TrackManager.hpp"
+#include "../ProjectManager.hpp"
 
 namespace magda {
 namespace {
 
-juce::String uppercase(const juce::String& text) {
-    return text.trim().toUpperCase();
-}
+constexpr double kBeatsPerBar = 4.0;
 
-juce::String normaliseTrackName(const juce::String& token) {
-    auto result = token.trim();
-    if (result.startsWithChar('@'))
-        result = result.fromFirstOccurrenceOf("@", false, false).substring(1).trim();
-    return result.trim();
-}
-
-bool tryParseNamedDouble(const std::vector<juce::String>& tokens, const juce::String& key,
-                         double& outValue) {
-    auto upperKey = key.toUpperCase();
-    for (size_t i = 0; i + 1 < tokens.size(); ++i) {
-        if (tokens[i].trim().toUpperCase() == upperKey) {
-            outValue = tokens[i + 1].getDoubleValue();
+bool looksLikeCompactLine(const juce::String& lineUpper) {
+    static const juce::StringArray ops = {"TRACK",  "DEL",   "MUTE",   "SOLO", "SET",
+                                          "CLIP",   "FX",    "SELECT", "ARP",  "CHORD",
+                                          "NOTE",   "MAGDA_COMPACT_V1"};
+    for (const auto& op : ops) {
+        if (lineUpper == op || lineUpper.startsWith(op + " "))
             return true;
-        }
     }
     return false;
 }
 
-bool tryParseNamedInt(const std::vector<juce::String>& tokens, const juce::String& key,
-                      int& outValue) {
-    auto upperKey = key.toUpperCase();
-    for (size_t i = 0; i + 1 < tokens.size(); ++i) {
-        if (tokens[i].trim().toUpperCase() == upperKey) {
-            outValue = tokens[i + 1].getIntValue();
-            return true;
-        }
-    }
-    return false;
+bool looksLikeCompact(const juce::String& firstLineUpper) {
+    return looksLikeCompactLine(firstLineUpper);
 }
 
-juce::String collectRemaining(const std::vector<juce::String>& tokens, size_t startIndex) {
-    juce::StringArray parts;
-    for (size_t i = startIndex; i < tokens.size(); ++i)
-        parts.add(tokens[i]);
-    return parts.joinIntoString(" ").trim();
-}
-
-TrackRef parseExplicitTrackRef(const std::vector<juce::String>& tokens, size_t& index) {
-    TrackRef ref;
-
-    if (index >= tokens.size())
-        return ref;
-
-    auto token = tokens[index].trim();
-    if (token.equalsIgnoreCase("TRACK")) {
-        if (index + 1 < tokens.size()) {
-            ref.name = tokens[index + 1].trim();
-            index += 2;
-            return ref;
-        }
-    }
-
-    if (token == "@" && index + 1 < tokens.size()) {
-        ref.name = tokens[index + 1].trim();
-        index += 2;
-        return ref;
-    }
-
-    if (token.startsWithChar('@')) {
-        ref.name = normaliseTrackName(token);
-        index += 1;
-        return ref;
-    }
-
-    return ref;
-}
-
-bool isDslLikely(const juce::String& text) {
-    auto trimmed = text.trim();
-    return trimmed.contains("track(") || trimmed.contains("clip.new") || trimmed.contains(".fx.") ||
-           trimmed.startsWith("MAGDA_DSL_V1");
-}
-
-bool startsWithDslPayload(const juce::String& text) {
-    auto trimmed = text.trimStart();
-    return trimmed.startsWithIgnoreCase("MAGDA_DSL_V1") || trimmed.startsWithIgnoreCase("track(") ||
-           trimmed.startsWithIgnoreCase("clip.new") || trimmed.startsWithIgnoreCase("select(");
-}
-
-bool startsWithStructuredPayload(const juce::String& text) {
-    auto trimmed = text.trim();
-    return trimmed.startsWithIgnoreCase("MAGDA_COMPACT_V1") ||
-           trimmed.startsWithIgnoreCase("MAGDA_IMPORT_JSON_V1") ||
-           trimmed.startsWithIgnoreCase("MAGDA_JSON_IMPORT_V1") || trimmed.startsWithChar('{') ||
-           startsWithDslPayload(trimmed);
-}
-
-int indexOfIgnoreCase(const juce::String& haystack, const juce::String& needle) {
-    return haystack.toUpperCase().indexOf(needle.toUpperCase());
-}
-
-juce::String extractStructuredSuffix(const juce::String& text) {
-    auto trimmed = text.trim();
+bool looksLikeDslLine(const juce::String& line) {
+    const auto trimmed = line.trim();
     if (trimmed.isEmpty())
-        return {};
-
-    if (startsWithStructuredPayload(trimmed))
-        return trimmed;
-
-    auto uppercaseText = trimmed.toUpperCase();
-    auto braceIndex = trimmed.indexOfChar('{');
-    if (braceIndex >= 0 &&
-        (uppercaseText.contains("\"FORMAT\"") || uppercaseText.contains("\"INSTRUCTIONS\"") ||
-         uppercaseText.contains("\"NOTES\"") || uppercaseText.contains("\"CHORDS\"") ||
-         uppercaseText.contains("\"CLIP\""))) {
-        return trimmed.substring(braceIndex).trim();
-    }
-
-    const juce::StringArray explicitMarkers{"MAGDA_COMPACT_V1", "MAGDA_IMPORT_JSON_V1",
-                                            "MAGDA_JSON_IMPORT_V1", "MAGDA_DSL_V1"};
-    int bestExplicitIndex = -1;
-    for (const auto& marker : explicitMarkers) {
-        auto markerIndex = indexOfIgnoreCase(trimmed, marker);
-        if (markerIndex >= 0 && (bestExplicitIndex < 0 || markerIndex < bestExplicitIndex))
-            bestExplicitIndex = markerIndex;
-    }
-    if (bestExplicitIndex >= 0)
-        return trimmed.substring(bestExplicitIndex).trim();
-
-    const juce::StringArray dslMarkers{"track(", "clip.new", "select("};
-    int bestDslIndex = -1;
-    for (const auto& marker : dslMarkers) {
-        auto markerIndex = indexOfIgnoreCase(trimmed, marker);
-        if (markerIndex >= 0 && (bestDslIndex < 0 || markerIndex < bestDslIndex))
-            bestDslIndex = markerIndex;
-    }
-    if (bestDslIndex >= 0)
-        return trimmed.substring(bestDslIndex).trim();
-
-    return trimmed;
+        return true;
+    if (trimmed.equalsIgnoreCase("MAGDA_DSL_V1"))
+        return true;
+    return trimmed.contains("track(") || trimmed.contains(".clip.") ||
+           trimmed.contains("fx.add") || trimmed.contains(".track.set(") ||
+           trimmed.contains("select(") || trimmed.contains("clip(");
 }
 
-juce::String formatTrackRef(const TrackRef& ref) {
+juce::String stripHeader(const juce::String& text, const juce::String& header) {
+    juce::StringArray lines;
+    lines.addLines(text);
+
+    juce::StringArray filtered;
+    bool removed = false;
+    for (const auto& rawLine : lines) {
+        auto line = rawLine.trim();
+        if (!removed && line.equalsIgnoreCase(header)) {
+            removed = true;
+            continue;
+        }
+        filtered.add(rawLine);
+    }
+    return filtered.joinIntoString("\n").trim();
+}
+
+int findRelevantStartLine(const juce::StringArray& lines, WebCopilotInputFormat format) {
+    for (int i = 0; i < lines.size(); ++i) {
+        const auto trimmed = lines[i].trim();
+        if (trimmed.isEmpty())
+            continue;
+
+        const auto upper = trimmed.toUpperCase();
+        switch (format) {
+            case WebCopilotInputFormat::CompactV1:
+                if (upper == "MAGDA_COMPACT_V1" || looksLikeCompact(upper))
+                    return i;
+                break;
+            case WebCopilotInputFormat::DslV1:
+                if (upper == "MAGDA_DSL_V1" || looksLikeDslLine(trimmed))
+                    return i;
+                break;
+            case WebCopilotInputFormat::JsonV1:
+                if (upper == "MAGDA_IMPORT_JSON_V1" || trimmed.startsWithChar('{') ||
+                    trimmed.startsWithChar('['))
+                    return i;
+                break;
+            case WebCopilotInputFormat::Unknown:
+                break;
+        }
+    }
+    return -1;
+}
+
+juce::String extractBalancedJson(const juce::String& text) {
+    const int objectPos = text.indexOfChar('{');
+    const int arrayPos = text.indexOfChar('[');
+
+    int start = -1;
+    juce::juce_wchar open = 0;
+    juce::juce_wchar close = 0;
+
+    if (objectPos >= 0 && (arrayPos < 0 || objectPos < arrayPos)) {
+        start = objectPos;
+        open = '{';
+        close = '}';
+    } else if (arrayPos >= 0) {
+        start = arrayPos;
+        open = '[';
+        close = ']';
+    }
+
+    if (start < 0)
+        return text.trim();
+
+    bool inString = false;
+    bool escaped = false;
+    int depth = 0;
+    for (int i = start; i < text.length(); ++i) {
+        auto ch = text[i];
+
+        if (escaped) {
+            escaped = false;
+            continue;
+        }
+        if (ch == '\\') {
+            escaped = true;
+            continue;
+        }
+        if (ch == '"') {
+            inString = !inString;
+            continue;
+        }
+        if (inString)
+            continue;
+
+        if (ch == open)
+            ++depth;
+        else if (ch == close) {
+            --depth;
+            if (depth == 0)
+                return text.substring(start, i + 1).trim();
+        }
+    }
+
+    return text.substring(start).trim();
+}
+
+juce::String trimToRelevantSection(const juce::String& text, WebCopilotInputFormat format) {
+    juce::StringArray lines;
+    lines.addLines(text);
+    const int start = findRelevantStartLine(lines, format);
+    if (start < 0)
+        return text.trim();
+
+    juce::StringArray kept;
+    bool started = false;
+    for (int i = start; i < lines.size(); ++i) {
+        const auto rawLine = lines[i];
+        const auto trimmed = rawLine.trim();
+
+        if (!started && trimmed.isEmpty())
+            continue;
+        started = true;
+
+        if (format == WebCopilotInputFormat::CompactV1) {
+            if (trimmed.isNotEmpty() && !looksLikeCompactLine(trimmed.toUpperCase()))
+                break;
+            kept.add(rawLine.trimEnd());
+            continue;
+        }
+
+        if (format == WebCopilotInputFormat::DslV1) {
+            if (trimmed.isNotEmpty() && !looksLikeDslLine(trimmed))
+                break;
+            kept.add(rawLine.trimEnd());
+            continue;
+        }
+
+        kept.add(rawLine.trimEnd());
+    }
+
+    auto result = kept.joinIntoString("\n").trim();
+    if (format == WebCopilotInputFormat::JsonV1)
+        return extractBalancedJson(stripHeader(result, "MAGDA_IMPORT_JSON_V1"));
+    return result;
+}
+
+juce::String describeTrackRef(const TrackRef& ref) {
     if (ref.implicit)
         return "current track";
     if (ref.id > 0)
         return "track #" + juce::String(ref.id);
     if (ref.name.isNotEmpty())
         return "track '" + ref.name + "'";
-    return "current track";
+    return "track";
 }
 
-}  // namespace
-
-juce::String WebCopilotImportParser::formatName(WebCopilotFormat format) {
-    switch (format) {
-        case WebCopilotFormat::Unknown:
-            return "Unknown";
-        case WebCopilotFormat::MagdaCompactV1:
-            return "MAGDA_COMPACT_V1";
-        case WebCopilotFormat::MagdaImportJsonV1:
-            return "MAGDA_IMPORT_JSON_V1";
-        case WebCopilotFormat::MagdaDslV1:
-            return "MAGDA_DSL_V1";
-        case WebCopilotFormat::LegacyCompact:
-            return "Legacy compact";
-    }
-    return "Unknown";
+void addTargetTrack(ImportPreview& preview, const juce::String& trackName) {
+    if (trackName.isNotEmpty() && !preview.targetTracks.contains(trackName))
+        preview.targetTracks.add(trackName);
 }
 
-juce::String WebCopilotImportParser::stripCodeFence(const juce::String& rawText) {
-    auto text = rawText.trim();
-    if (!text.contains("```"))
-        return extractStructuredSuffix(text);
-
-    juce::String fallbackBlock;
-    int searchStart = 0;
-    while (searchStart < text.length()) {
-        auto openFence = text.indexOf(searchStart, "```");
-        if (openFence < 0)
+juce::String trimFloat(double value, int decimals = 2) {
+    juce::String s(value, decimals);
+    while (s.containsChar('.') && (s.endsWithChar('0') || s.endsWithChar('.'))) {
+        if (s.endsWithChar('.')) {
+            s = s.dropLastCharacters(1);
             break;
-
-        auto headerEnd = text.indexOfChar(openFence + 3, '\n');
-        if (headerEnd < 0)
-            break;
-
-        auto fenceInfo = text.substring(openFence + 3, headerEnd).trim();
-        auto closeFence = text.indexOf(headerEnd + 1, "```");
-
-        juce::String blockBody;
-        if (closeFence >= 0)
-            blockBody = text.substring(headerEnd + 1, closeFence).trim();
-        else
-            blockBody = text.substring(headerEnd + 1).trim();
-
-        auto candidate = fenceInfo.isNotEmpty() ? fenceInfo + "\n" + blockBody : blockBody;
-        auto extracted = extractStructuredSuffix(candidate);
-        if (fallbackBlock.isEmpty())
-            fallbackBlock = extracted;
-        if (startsWithStructuredPayload(extracted))
-            return extracted;
-
-        if (closeFence < 0)
-            break;
-        searchStart = closeFence + 3;
-    }
-
-    if (fallbackBlock.isNotEmpty())
-        return fallbackBlock;
-
-    return extractStructuredSuffix(text);
-}
-
-std::vector<juce::String> WebCopilotImportParser::tokenizePreservingQuotes(const juce::String& line) {
-    std::vector<juce::String> tokens;
-    juce::String current;
-    bool inQuote = false;
-
-    for (int i = 0; i < line.length(); ++i) {
-        auto ch = line[i];
-        if (ch == '"') {
-            inQuote = !inQuote;
-            continue;
         }
+        s = s.dropLastCharacters(1);
+    }
+    return s;
+}
 
-        if (!inQuote && juce::CharacterFunctions::isWhitespace(ch)) {
-            if (current.isNotEmpty()) {
-                tokens.push_back(current.trim());
-                current.clear();
+void addInstructionDescription(const Instruction& inst, ImportPreview& preview) {
+    switch (inst.opcode) {
+        case OpCode::Track: {
+            const auto& op = std::get<TrackOp>(inst.payload);
+            ++preview.trackCreates;
+            if (op.fxAlias.isNotEmpty()) {
+                preview.actions.add("Create track from FX alias '" + op.fxAlias + "'");
+                addTargetTrack(preview, op.name.isNotEmpty() ? op.name : op.fxAlias);
+            } else {
+                preview.actions.add("Create track '" + op.name + "'");
+                addTargetTrack(preview, op.name);
             }
-            continue;
+            break;
         }
-
-        current << ch;
+        case OpCode::Del: {
+            const auto& op = std::get<DelOp>(inst.payload);
+            preview.actions.add("Delete " + describeTrackRef(op.target));
+            preview.destructive = true;
+            if (op.target.name.isNotEmpty())
+                addTargetTrack(preview, op.target.name);
+            break;
+        }
+        case OpCode::Mute: {
+            const auto& op = std::get<MuteOp>(inst.payload);
+            preview.actions.add("Mute track '" + op.name + "'");
+            addTargetTrack(preview, op.name);
+            break;
+        }
+        case OpCode::Solo: {
+            const auto& op = std::get<SoloOp>(inst.payload);
+            preview.actions.add("Solo track '" + op.name + "'");
+            addTargetTrack(preview, op.name);
+            break;
+        }
+        case OpCode::Set: {
+            const auto& op = std::get<SetOp>(inst.payload);
+            juce::StringArray propNames;
+            for (const auto& key : op.props.getAllKeys())
+                propNames.add(key);
+            preview.actions.add("Set properties on " + describeTrackRef(op.target) +
+                                (propNames.isEmpty() ? juce::String() : " (" + propNames.joinIntoString(", ") + ")"));
+            if (op.target.name.isNotEmpty())
+                addTargetTrack(preview, op.target.name);
+            break;
+        }
+        case OpCode::Clip: {
+            const auto& op = std::get<ClipOp>(inst.payload);
+            ++preview.clipCreates;
+            preview.actions.add("Create MIDI clip on " + describeTrackRef(op.target) + " at bar " +
+                                trimFloat(op.bar) + " for " + trimFloat(op.lengthBars) + " bars");
+            if (op.target.name.isNotEmpty())
+                addTargetTrack(preview, op.target.name);
+            break;
+        }
+        case OpCode::Fx: {
+            const auto& op = std::get<FxOp>(inst.payload);
+            ++preview.fxAdds;
+            preview.actions.add("Add FX '" + op.fxName + "' to " + describeTrackRef(op.target));
+            if (op.target.name.isNotEmpty())
+                addTargetTrack(preview, op.target.name);
+            break;
+        }
+        case OpCode::Select: {
+            const auto& op = std::get<SelectOp>(inst.payload);
+            preview.actions.add("Select " + juce::String(op.target == SelectOp::Target::Clips ? "clips" : "tracks"));
+            break;
+        }
+        case OpCode::Arp: {
+            const auto& op = std::get<ArpOp>(inst.payload);
+            ++preview.arpAdds;
+            preview.actions.add("Add arpeggio " + op.root + op.quality + " at beat " + trimFloat(op.beat));
+            break;
+        }
+        case OpCode::Chord: {
+            const auto& op = std::get<ChordOp>(inst.payload);
+            ++preview.chordAdds;
+            preview.actions.add("Add chord " + op.root + op.quality + " at beat " + trimFloat(op.beat));
+            break;
+        }
+        case OpCode::Note: {
+            const auto& op = std::get<NoteOp>(inst.payload);
+            ++preview.noteAdds;
+            preview.actions.add("Add note " + op.pitch + " at beat " + trimFloat(op.beat));
+            break;
+        }
     }
-
-    if (current.isNotEmpty())
-        tokens.push_back(current.trim());
-
-    return tokens;
 }
 
-juce::String WebCopilotImportParser::trimQuotes(const juce::String& value) {
-    auto trimmed = value.trim();
-    if (trimmed.length() >= 2 && trimmed.startsWithChar('"') && trimmed.endsWithChar('"'))
-        return trimmed.substring(1, trimmed.length() - 1);
-    return trimmed;
+const juce::DynamicObject* asObject(const juce::var& value) {
+    return value.getDynamicObject();
 }
 
-bool WebCopilotImportParser::isNumeric(const juce::String& value) {
-    auto trimmed = value.trim();
-    if (trimmed.isEmpty())
+juce::String getString(const juce::var& value, const juce::String& fallback = {}) {
+    if (value.isVoid() || value.isUndefined() || value.isArray())
+        return fallback;
+    auto text = value.toString().trim();
+    return text.isNotEmpty() ? text : fallback;
+}
+
+double getDouble(const juce::var& value, double fallback = 0.0) {
+    if (value.isVoid() || value.isUndefined())
+        return fallback;
+    return static_cast<double>(value);
+}
+
+int getInt(const juce::var& value, int fallback = 0) {
+    if (value.isVoid() || value.isUndefined())
+        return fallback;
+    return static_cast<int>(value);
+}
+
+bool getBool(const juce::var& value, bool fallback = false) {
+    if (value.isBool())
+        return static_cast<bool>(value);
+    auto text = value.toString().trim().toLowerCase();
+    if (text == "true" || text == "1")
+        return true;
+    if (text == "false" || text == "0")
         return false;
-    bool decimalSeen = false;
-    for (int i = 0; i < trimmed.length(); ++i) {
-        auto ch = trimmed[i];
-        if (i == 0 && (ch == '-' || ch == '+'))
-            continue;
-        if (ch == '.') {
-            if (decimalSeen)
-                return false;
-            decimalSeen = true;
-            continue;
-        }
-        if (!juce::CharacterFunctions::isDigit(ch))
-            return false;
-    }
-    return true;
+    return fallback;
 }
 
-TrackRef WebCopilotImportParser::parseTrackRefToken(const juce::String& token) {
+TrackRef parseTrackRefToken(const juce::String& token) {
     TrackRef ref;
     auto trimmed = token.trim();
     if (trimmed.isEmpty()) {
         ref.implicit = true;
         return ref;
     }
-    if (trimmed.startsWithChar('@')) {
-        ref.name = normaliseTrackName(trimmed);
-        return ref;
-    }
-    if (isNumeric(trimmed)) {
+    if (trimmed.startsWithChar('@'))
+        trimmed = trimmed.substring(1);
+    if (trimmed.containsOnly("0123456789"))
         ref.id = trimmed.getIntValue();
-        return ref;
-    }
-    ref.name = trimmed;
+    else
+        ref.name = trimmed;
     return ref;
 }
 
-void WebCopilotImportParser::addPreviewLine(ImportPreview& preview, const juce::String& line) {
-    if (line.isNotEmpty())
-        preview.summaryLines.add(line);
+TrackRef parseTrackRefVar(const juce::var& value, const juce::String& fallbackName = {}) {
+    if (value.isVoid() || value.isUndefined()) {
+        if (fallbackName.isNotEmpty())
+            return TrackRef{-1, fallbackName, false};
+        return TrackRef{-1, {}, true};
+    }
+
+    if (value.isInt() || value.isInt64() || value.isDouble())
+        return TrackRef{static_cast<int>(value), {}, false};
+
+    auto text = getString(value);
+    if (text.isNotEmpty())
+        return parseTrackRefToken(text);
+
+    if (fallbackName.isNotEmpty())
+        return TrackRef{-1, fallbackName, false};
+    return TrackRef{-1, {}, true};
 }
 
-void WebCopilotImportParser::summariseInstructions(ImportPreview& preview) {
-    for (const auto& instruction : preview.instructions) {
-        switch (instruction.opcode) {
+TrackRef parseTrackRefFromObject(const juce::DynamicObject& object,
+                                 const juce::String& fallbackName = {}) {
+    if (object.hasProperty("track_ref"))
+        return parseTrackRefVar(object.getProperty("track_ref"), fallbackName);
+    if (object.hasProperty("target_track"))
+        return parseTrackRefVar(object.getProperty("target_track"), fallbackName);
+    if (object.hasProperty("track"))
+        return parseTrackRefVar(object.getProperty("track"), fallbackName);
+    if (object.hasProperty("name") && fallbackName.isEmpty())
+        return parseTrackRefVar(object.getProperty("name"));
+    return parseTrackRefVar(juce::var(), fallbackName);
+}
+
+bool appendNoteInstruction(const juce::DynamicObject& noteObj, std::vector<Instruction>& out,
+                           juce::String& error) {
+    NoteOp op;
+    op.pitch = getString(noteObj.getProperty("pitch"));
+    if (op.pitch.isEmpty())
+        op.pitch = getString(noteObj.getProperty("note"));
+    if (op.pitch.isEmpty()) {
+        error = "NOTE JSON entry requires pitch or note.";
+        return false;
+    }
+    op.beat = getDouble(noteObj.getProperty("beat"), 0.0);
+    op.length = getDouble(noteObj.getProperty("length"),
+                          getDouble(noteObj.getProperty("length_beats"), 1.0));
+    if (noteObj.hasProperty("velocity"))
+        op.velocity = getInt(noteObj.getProperty("velocity"), -1);
+    else if (noteObj.hasProperty("vel"))
+        op.velocity = getInt(noteObj.getProperty("vel"), -1);
+    out.push_back({OpCode::Note, op});
+    return true;
+}
+
+bool appendChordInstruction(const juce::DynamicObject& chordObj, std::vector<Instruction>& out,
+                            juce::String& error) {
+    ChordOp op;
+    op.root = getString(chordObj.getProperty("root"));
+    if (op.root.isEmpty())
+        op.root = getString(chordObj.getProperty("pitch"));
+    if (op.root.isEmpty()) {
+        error = "CHORD JSON entry requires root or pitch.";
+        return false;
+    }
+    op.quality = getString(chordObj.getProperty("quality"));
+    if (op.quality.isEmpty())
+        op.quality = getString(chordObj.getProperty("type"), "maj");
+    op.beat = getDouble(chordObj.getProperty("beat"), 0.0);
+    op.length = getDouble(chordObj.getProperty("length"),
+                          getDouble(chordObj.getProperty("length_beats"), 4.0));
+    if (chordObj.hasProperty("velocity"))
+        op.velocity = getInt(chordObj.getProperty("velocity"), -1);
+    else if (chordObj.hasProperty("vel"))
+        op.velocity = getInt(chordObj.getProperty("vel"), -1);
+    out.push_back({OpCode::Chord, op});
+    return true;
+}
+
+bool appendArpInstruction(const juce::DynamicObject& arpObj, std::vector<Instruction>& out,
+                          juce::String& error) {
+    ArpOp op;
+    op.root = getString(arpObj.getProperty("root"));
+    if (op.root.isEmpty())
+        op.root = getString(arpObj.getProperty("pitch"));
+    if (op.root.isEmpty()) {
+        error = "ARP JSON entry requires root or pitch.";
+        return false;
+    }
+    op.quality = getString(arpObj.getProperty("quality"), getString(arpObj.getProperty("type"), "maj"));
+    op.beat = getDouble(arpObj.getProperty("beat"), 0.0);
+    op.step = getDouble(arpObj.getProperty("step"), 0.5);
+    op.beats = getDouble(arpObj.getProperty("beats"),
+                         getDouble(arpObj.getProperty("length_beats"), -1.0));
+    out.push_back({OpCode::Arp, op});
+    return true;
+}
+
+bool appendPropsInstruction(const juce::var& propsVar, const TrackRef& target,
+                            std::vector<Instruction>& out) {
+    const auto* propsObj = asObject(propsVar);
+    if (propsObj == nullptr)
+        return false;
+
+    SetOp setOp;
+    setOp.target = target;
+    for (const auto& key : propsObj->getProperties().getAllKeys())
+        setOp.props.set(key.toString(), propsObj->getProperty(key).toString());
+
+    if (setOp.props.size() == 0)
+        return false;
+
+    out.push_back({OpCode::Set, setOp});
+    return true;
+}
+
+bool appendFxInstructions(const juce::var& fxVar, const TrackRef& target,
+                          std::vector<Instruction>& out) {
+    if (fxVar.isArray()) {
+        auto* arr = fxVar.getArray();
+        bool added = false;
+        for (const auto& entry : *arr) {
+            auto fxName = getString(entry);
+            if (fxName.isEmpty())
+                continue;
+            out.push_back({OpCode::Fx, FxOp{target, fxName}});
+            added = true;
+        }
+        return added;
+    }
+
+    auto fxName = getString(fxVar);
+    if (fxName.isEmpty())
+        return false;
+    out.push_back({OpCode::Fx, FxOp{target, fxName}});
+    return true;
+}
+
+bool appendClipBundle(const juce::DynamicObject& clipObj, const TrackRef& defaultTarget,
+                      std::vector<Instruction>& out, juce::String& error) {
+    TrackRef target = parseTrackRefFromObject(clipObj, defaultTarget.name);
+    if (target.implicit && !defaultTarget.implicit)
+        target = defaultTarget;
+
+    ClipOp clipOp;
+    clipOp.target = target;
+    clipOp.bar = getDouble(clipObj.getProperty("bar"), 1.0);
+    clipOp.lengthBars = getDouble(clipObj.getProperty("length_bars"),
+                                  getDouble(clipObj.getProperty("lengthBars"), 4.0));
+    clipOp.name = getString(clipObj.getProperty("name"));
+    out.push_back({OpCode::Clip, clipOp});
+
+    const auto appendArrayObjects = [&out, &error](const juce::var& var,
+                                                   auto appendFn) -> bool {
+        if (!var.isArray())
+            return true;
+        auto* arr = var.getArray();
+        for (const auto& entry : *arr) {
+            const auto* entryObj = asObject(entry);
+            if (entryObj == nullptr) {
+                error = "Expected an array of JSON objects inside a clip bundle.";
+                return false;
+            }
+            if (!appendFn(*entryObj, out, error))
+                return false;
+        }
+        return true;
+    };
+
+    if (!appendArrayObjects(clipObj.getProperty("notes"), appendNoteInstruction))
+        return false;
+    if (!appendArrayObjects(clipObj.getProperty("chords"), appendChordInstruction))
+        return false;
+    if (!appendArrayObjects(clipObj.getProperty("arps"), appendArpInstruction))
+        return false;
+
+    return true;
+}
+
+bool appendSimpleBundle(const juce::DynamicObject& rootObj, std::vector<Instruction>& out,
+                        juce::String& error) {
+    const auto rootTarget = parseTrackRefFromObject(rootObj);
+    const auto targetName = rootTarget.name;
+
+    const bool createTrack = getBool(rootObj.getProperty("create_track")) ||
+                             getBool(rootObj.getProperty("ensure_track"));
+    if (createTrack) {
+        TrackOp trackOp;
+        trackOp.name = targetName.isNotEmpty() ? targetName : getString(rootObj.getProperty("name"));
+        if (trackOp.name.isEmpty()) {
+            error = "JSON import requested create_track but no track name was provided.";
+            return false;
+        }
+        out.push_back({OpCode::Track, trackOp});
+    }
+
+    appendPropsInstruction(rootObj.getProperty("props"),
+                           targetName.isNotEmpty() ? TrackRef{-1, targetName, false} : rootTarget,
+                           out);
+    appendFxInstructions(rootObj.getProperty("fx"),
+                         targetName.isNotEmpty() ? TrackRef{-1, targetName, false} : rootTarget, out);
+
+    const auto appendClipArrays = [&](const juce::var& clipsVar) -> bool {
+        if (!clipsVar.isArray())
+            return true;
+        auto* arr = clipsVar.getArray();
+        for (const auto& entry : *arr) {
+            const auto* clipObj = asObject(entry);
+            if (clipObj == nullptr) {
+                error = "clips must contain JSON objects.";
+                return false;
+            }
+            if (!appendClipBundle(*clipObj,
+                                  targetName.isNotEmpty() ? TrackRef{-1, targetName, false} : rootTarget,
+                                  out, error)) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    if (const auto* clipObj = asObject(rootObj.getProperty("clip"))) {
+        if (!appendClipBundle(*clipObj,
+                              targetName.isNotEmpty() ? TrackRef{-1, targetName, false} : rootTarget,
+                              out, error)) {
+            return false;
+        }
+    } else if (!appendClipArrays(rootObj.getProperty("clips"))) {
+        return false;
+    } else {
+        const bool hasNoteMaterial = rootObj.getProperty("notes").isArray() ||
+                                     rootObj.getProperty("chords").isArray() ||
+                                     rootObj.getProperty("arps").isArray();
+        if (hasNoteMaterial) {
+            juce::DynamicObject implicitClip;
+            implicitClip.setProperty("bar", getDouble(rootObj.getProperty("bar"), 1.0));
+            implicitClip.setProperty("length_bars",
+                                     getDouble(rootObj.getProperty("length_bars"), 4.0));
+            implicitClip.setProperty("name", getString(rootObj.getProperty("clip_name")));
+            implicitClip.setProperty("notes", rootObj.getProperty("notes"));
+            implicitClip.setProperty("chords", rootObj.getProperty("chords"));
+            implicitClip.setProperty("arps", rootObj.getProperty("arps"));
+            if (!appendClipBundle(implicitClip,
+                                  targetName.isNotEmpty() ? TrackRef{-1, targetName, false} : rootTarget,
+                                  out, error)) {
+                return false;
+            }
+        }
+    }
+
+    return !out.empty();
+}
+
+bool appendTrackBundle(const juce::DynamicObject& trackObj, std::vector<Instruction>& out,
+                       juce::String& error) {
+    const auto trackName = getString(trackObj.getProperty("name"),
+                                     getString(trackObj.getProperty("target_track")));
+    if (trackName.isEmpty()) {
+        error = "Each track JSON bundle requires a name or target_track.";
+        return false;
+    }
+
+    const bool createTrack = getBool(trackObj.getProperty("create_track")) ||
+                             getBool(trackObj.getProperty("create")) ||
+                             getBool(trackObj.getProperty("ensure_track"));
+
+    if (createTrack)
+        out.push_back({OpCode::Track, TrackOp{trackName, {}}});
+
+    const TrackRef target{-1, trackName, false};
+    appendPropsInstruction(trackObj.getProperty("props"), target, out);
+    appendFxInstructions(trackObj.getProperty("fx"), target, out);
+
+    if (const auto* clipObj = asObject(trackObj.getProperty("clip"))) {
+        if (!appendClipBundle(*clipObj, target, out, error))
+            return false;
+    }
+
+    if (trackObj.getProperty("clips").isArray()) {
+        auto* arr = trackObj.getProperty("clips").getArray();
+        for (const auto& entry : *arr) {
+            const auto* clipObj = asObject(entry);
+            if (clipObj == nullptr) {
+                error = "tracks[].clips must contain JSON objects.";
+                return false;
+            }
+            if (!appendClipBundle(*clipObj, target, out, error))
+                return false;
+        }
+    }
+
+    return true;
+}
+
+bool appendInstructionObject(const juce::DynamicObject& object, std::vector<Instruction>& out,
+                             juce::String& error) {
+    auto op = getString(object.getProperty("op"), getString(object.getProperty("type"))).toLowerCase();
+    if (op.isEmpty()) {
+        error = "JSON instruction object requires an op or type field.";
+        return false;
+    }
+
+    if (op == "track") {
+        TrackOp trackOp;
+        trackOp.name = getString(object.getProperty("name"));
+        trackOp.fxAlias = getString(object.getProperty("fx_alias"));
+        if (trackOp.name.isEmpty() && trackOp.fxAlias.isEmpty()) {
+            error = "track instruction requires name or fx_alias.";
+            return false;
+        }
+        out.push_back({OpCode::Track, trackOp});
+        return true;
+    }
+
+    if (op == "del" || op == "delete_track") {
+        DelOp delOp;
+        delOp.target = parseTrackRefFromObject(object);
+        out.push_back({OpCode::Del, delOp});
+        return true;
+    }
+
+    if (op == "mute") {
+        auto name = getString(object.getProperty("name"), getString(object.getProperty("target_track")));
+        if (name.isEmpty()) {
+            error = "mute instruction requires name or target_track.";
+            return false;
+        }
+        out.push_back({OpCode::Mute, MuteOp{name}});
+        return true;
+    }
+
+    if (op == "solo") {
+        auto name = getString(object.getProperty("name"), getString(object.getProperty("target_track")));
+        if (name.isEmpty()) {
+            error = "solo instruction requires name or target_track.";
+            return false;
+        }
+        out.push_back({OpCode::Solo, SoloOp{name}});
+        return true;
+    }
+
+    if (op == "set") {
+        SetOp setOp;
+        setOp.target = parseTrackRefFromObject(object);
+        if (!appendPropsInstruction(object.getProperty("props"), setOp.target, out)) {
+            error = "set instruction requires a props object.";
+            return false;
+        }
+        return true;
+    }
+
+    if (op == "clip") {
+        ClipOp clipOp;
+        clipOp.target = parseTrackRefFromObject(object);
+        clipOp.bar = getDouble(object.getProperty("bar"), 1.0);
+        clipOp.lengthBars = getDouble(object.getProperty("length_bars"), 4.0);
+        clipOp.name = getString(object.getProperty("name"));
+        out.push_back({OpCode::Clip, clipOp});
+        return true;
+    }
+
+    if (op == "fx") {
+        auto fxName = getString(object.getProperty("fx"), getString(object.getProperty("name")));
+        if (fxName.isEmpty()) {
+            error = "fx instruction requires fx or name.";
+            return false;
+        }
+        out.push_back({OpCode::Fx, FxOp{parseTrackRefFromObject(object), fxName}});
+        return true;
+    }
+
+    if (op == "select") {
+        SelectOp selectOp;
+        auto target = getString(object.getProperty("target"), "clips").toLowerCase();
+        selectOp.target = target == "tracks" ? SelectOp::Target::Tracks : SelectOp::Target::Clips;
+        selectOp.field = getString(object.getProperty("field"));
+        selectOp.op = getString(object.getProperty("operator"), getString(object.getProperty("op_compare")));
+        selectOp.value = getString(object.getProperty("value"));
+        out.push_back({OpCode::Select, selectOp});
+        return true;
+    }
+
+    if (op == "note")
+        return appendNoteInstruction(object, out, error);
+    if (op == "chord")
+        return appendChordInstruction(object, out, error);
+    if (op == "arp")
+        return appendArpInstruction(object, out, error);
+
+    error = "Unsupported JSON instruction op: " + op;
+    return false;
+}
+
+bool parseJsonToInstructions(const juce::String& jsonPayload, std::vector<Instruction>& out,
+                             juce::String& error) {
+    out.clear();
+    error.clear();
+
+    auto json = juce::JSON::parse(jsonPayload);
+    if (json.isVoid()) {
+        error = "Could not parse MAGDA_IMPORT_JSON_V1 payload.";
+        return false;
+    }
+
+    if (json.isArray()) {
+        auto* arr = json.getArray();
+        for (const auto& entry : *arr) {
+            const auto* obj = asObject(entry);
+            if (obj == nullptr) {
+                error = "Top-level JSON array entries must be objects.";
+                return false;
+            }
+            if (!appendInstructionObject(*obj, out, error))
+                return false;
+        }
+        return !out.empty();
+    }
+
+    const auto* rootObj = asObject(json);
+    if (rootObj == nullptr) {
+        error = "JSON payload must be an object or an array.";
+        return false;
+    }
+
+    if (rootObj->getProperty("instructions").isArray()) {
+        auto* arr = rootObj->getProperty("instructions").getArray();
+        for (const auto& entry : *arr) {
+            const auto* obj = asObject(entry);
+            if (obj == nullptr) {
+                error = "instructions must contain JSON objects.";
+                return false;
+            }
+            if (!appendInstructionObject(*obj, out, error))
+                return false;
+        }
+        return !out.empty();
+    }
+
+    if (rootObj->getProperty("tracks").isArray()) {
+        auto* arr = rootObj->getProperty("tracks").getArray();
+        for (const auto& entry : *arr) {
+            const auto* obj = asObject(entry);
+            if (obj == nullptr) {
+                error = "tracks must contain JSON objects.";
+                return false;
+            }
+            if (!appendTrackBundle(*obj, out, error))
+                return false;
+        }
+        return !out.empty();
+    }
+
+    if (appendSimpleBundle(*rootObj, out, error))
+        return true;
+
+    if (error.isEmpty())
+        error = "JSON import payload did not contain any executable MAGDA instructions.";
+    return false;
+}
+
+int findExistingTrackId(const TrackRef& ref) {
+    auto& trackManager = TrackManager::getInstance();
+    if (ref.isById()) {
+        const int index = ref.id - 1;
+        if (index >= 0 && index < trackManager.getNumTracks())
+            return trackManager.getTracks()[static_cast<size_t>(index)].id;
+        return INVALID_TRACK_ID;
+    }
+
+    if (ref.name.isNotEmpty()) {
+        for (const auto& track : trackManager.getTracks()) {
+            if (track.name.equalsIgnoreCase(ref.name))
+                return track.id;
+        }
+    }
+
+    return INVALID_TRACK_ID;
+}
+
+juce::String findExistingTrackName(const TrackRef& ref) {
+    if (ref.name.isNotEmpty())
+        return ref.name;
+    if (const auto* track = TrackManager::getInstance().getTrack(findExistingTrackId(ref)))
+        return track->name;
+    return {};
+}
+
+bool hasInitialTrackContext() {
+    auto& selection = SelectionManager::getInstance();
+    if (selection.getSelectedTrack() != INVALID_TRACK_ID && selection.getSelectedTrack() != MASTER_TRACK_ID)
+        return true;
+    if (selection.getSelectedClip() != INVALID_CLIP_ID)
+        return true;
+    return !selection.getSelectedTracks().empty() || !selection.getSelectedClips().empty();
+}
+
+double currentTempo() {
+    return juce::jmax(1.0, ProjectManager::getInstance().getCurrentProjectInfo().tempo);
+}
+
+double barsToTime(double bar) {
+    return (bar - 1.0) * kBeatsPerBar * 60.0 / currentTempo();
+}
+
+void addPreviewWarnings(const std::vector<Instruction>& instructions, ImportPreview& preview) {
+    auto& trackManager = TrackManager::getInstance();
+    auto& clipManager = ClipManager::getInstance();
+    std::unordered_set<std::string> pendingTrackCreates;
+    bool hasTrackContext = hasInitialTrackContext();
+
+    for (const auto& inst : instructions) {
+        switch (inst.opcode) {
             case OpCode::Track: {
-                preview.trackCreates++;
-                const auto& op = std::get<TrackOp>(instruction.payload);
-                if (op.fxAlias.isNotEmpty())
-                    addPreviewLine(preview, "+ Create track from FX alias '" + op.fxAlias + "'");
-                else
-                    addPreviewLine(preview, "+ Create track '" + op.name + "'");
+                const auto& op = std::get<TrackOp>(inst.payload);
+                const auto trackName = op.name.isNotEmpty() ? op.name : op.fxAlias;
+                if (trackName.isNotEmpty()) {
+                    if (findExistingTrackId(TrackRef{-1, trackName, false}) != INVALID_TRACK_ID)
+                        preview.warnings.add("A track named '" + trackName + "' already exists. This import will create another one.");
+                    pendingTrackCreates.insert(trackName.toStdString());
+                    hasTrackContext = true;
+                }
                 break;
             }
             case OpCode::Clip: {
-                preview.clipCreates++;
-                const auto& op = std::get<ClipOp>(instruction.payload);
-                addPreviewLine(preview, "+ Create clip on " + formatTrackRef(op.target) +
-                                            " at bar " + juce::String(op.bar, 2) +
-                                            " for " + juce::String(op.lengthBars, 2) + " bars");
-                break;
-            }
-            case OpCode::Note: {
-                preview.noteAdds++;
-                const auto& op = std::get<NoteOp>(instruction.payload);
-                addPreviewLine(preview, "+ Add note " + op.pitch + " at beat " +
-                                            juce::String(op.beat, 2) + " len " +
-                                            juce::String(op.length, 2));
-                break;
-            }
-            case OpCode::Chord: {
-                preview.chordAdds++;
-                const auto& op = std::get<ChordOp>(instruction.payload);
-                addPreviewLine(preview, "+ Add chord " + op.root + " " + op.quality +
-                                            " at beat " + juce::String(op.beat, 2));
+                const auto& op = std::get<ClipOp>(inst.payload);
+                if (op.target.implicit) {
+                    if (!hasTrackContext)
+                        preview.warnings.add("A CLIP instruction uses the current track context, but no current track is guaranteed from the preview.");
+                    break;
+                }
+
+                auto targetName = findExistingTrackName(op.target);
+                if (op.target.name.isNotEmpty())
+                    targetName = op.target.name;
+                const bool pendingCreate = targetName.isNotEmpty() && pendingTrackCreates.count(targetName.toStdString()) > 0;
+                const int trackId = findExistingTrackId(op.target);
+                if (trackId == INVALID_TRACK_ID && !pendingCreate) {
+                    preview.warnings.add("Target " + describeTrackRef(op.target) + " does not currently exist.");
+                    break;
+                }
+                hasTrackContext = true;
+
+                if (trackId != INVALID_TRACK_ID) {
+                    const double startTime = barsToTime(op.bar);
+                    const double endTime = barsToTime(op.bar + op.lengthBars);
+                    const auto overlaps = clipManager.getClipsInRange(trackId, startTime, endTime);
+                    if (!overlaps.empty()) {
+                        const auto trackNameForWarning = targetName.isNotEmpty() ? targetName : juce::String("#") + juce::String(op.target.id);
+                        preview.warnings.add("Clip target '" + trackNameForWarning +
+                                             "' already has " + juce::String(static_cast<int>(overlaps.size())) +
+                                             " overlapping arrangement clip(s) in that range.");
+                    }
+                }
                 break;
             }
             case OpCode::Fx: {
-                preview.fxAdds++;
-                const auto& op = std::get<FxOp>(instruction.payload);
-                addPreviewLine(preview, "+ Add FX '" + op.fxName + "' on " +
-                                            formatTrackRef(op.target));
+                const auto& op = std::get<FxOp>(inst.payload);
+                if (op.target.implicit && !hasTrackContext)
+                    preview.warnings.add("An FX instruction uses the current track context, but no current track is guaranteed from the preview.");
+                if (!op.target.implicit)
+                    hasTrackContext = true;
                 break;
             }
             case OpCode::Set: {
-                const auto& op = std::get<SetOp>(instruction.payload);
-                juce::StringArray pairs;
-                for (const auto& key : op.props.getAllKeys())
-                    pairs.add(key + "=" + op.props.getValue(key, {}));
-                addPreviewLine(preview, "~ Set " + formatTrackRef(op.target) + ": " +
-                                            pairs.joinIntoString(", "));
+                const auto& op = std::get<SetOp>(inst.payload);
+                if (op.target.implicit && !hasTrackContext)
+                    preview.warnings.add("A SET instruction uses the current track context, but no current track is guaranteed from the preview.");
+                if (!op.target.implicit)
+                    hasTrackContext = true;
                 break;
             }
-            case OpCode::Mute: {
-                const auto& op = std::get<MuteOp>(instruction.payload);
-                addPreviewLine(preview, "~ Mute track '" + op.name + "'");
+            default:
                 break;
-            }
-            case OpCode::Solo: {
-                const auto& op = std::get<SoloOp>(instruction.payload);
-                addPreviewLine(preview, "~ Solo track '" + op.name + "'");
-                break;
-            }
-            case OpCode::Del: {
-                preview.destructive = true;
-                const auto& op = std::get<DelOp>(instruction.payload);
-                addPreviewLine(preview, "! Delete " + formatTrackRef(op.target));
-                break;
-            }
-            case OpCode::Arp: {
-                const auto& op = std::get<ArpOp>(instruction.payload);
-                addPreviewLine(preview, "+ Add arp " + op.root + " " + op.quality + " at beat " +
-                                            juce::String(op.beat, 2));
-                break;
-            }
-            case OpCode::Select: {
-                addPreviewLine(preview, "~ Selection command");
-                break;
+        }
+    }
+
+    if (preview.format == WebCopilotInputFormat::JsonV1 && preview.compactInstructions.empty())
+        preview.warnings.add("JSON import parsed, but it produced no compact instructions.");
+
+    juce::ignoreUnused(trackManager);
+}
+
+void populatePreviewFromInstructions(const std::vector<Instruction>& instructions,
+                                     ImportPreview& preview) {
+    preview.compactInstructions = instructions;
+    for (const auto& inst : preview.compactInstructions)
+        addInstructionDescription(inst, preview);
+    addPreviewWarnings(preview.compactInstructions, preview);
+}
+
+int deleteOverlappingClips(const std::vector<Instruction>& instructions, juce::StringArray& log) {
+    auto& clipManager = ClipManager::getInstance();
+    std::unordered_set<ClipId> deleted;
+    int totalDeleted = 0;
+
+    for (const auto& inst : instructions) {
+        if (inst.opcode != OpCode::Clip)
+            continue;
+        const auto& op = std::get<ClipOp>(inst.payload);
+        if (op.target.implicit)
+            continue;
+
+        const int trackId = findExistingTrackId(op.target);
+        if (trackId == INVALID_TRACK_ID)
+            continue;
+
+        const double startTime = barsToTime(op.bar);
+        const double endTime = barsToTime(op.bar + op.lengthBars);
+        const auto overlapping = clipManager.getClipsInRange(trackId, startTime, endTime);
+        for (auto clipId : overlapping) {
+            if (deleted.insert(clipId).second) {
+                clipManager.deleteClip(clipId);
+                ++totalDeleted;
             }
         }
     }
 
-    if (preview.instructions.empty() && preview.rawDsl.isEmpty())
-        preview.warning = "No executable instructions were detected.";
+    if (totalDeleted > 0)
+        log.add("Deleted " + juce::String(totalDeleted) + " overlapping clip(s) before applying new import.");
+    return totalDeleted;
 }
 
-ImportPreview WebCopilotImportParser::parse(const juce::String& rawText) const {
-    auto text = stripCodeFence(rawText).trim();
-    if (text.isEmpty()) {
-        ImportPreview preview;
-        preview.error = "Paste AI output first.";
-        return preview;
+}  // namespace
+
+juce::String WebCopilotImportParser::normalizeInput(const juce::String& input) {
+    juce::StringArray lines;
+    lines.addLines(input);
+
+    juce::StringArray cleaned;
+    for (const auto& rawLine : lines) {
+        auto trimmed = rawLine.trim();
+        if (trimmed.startsWith("```"))
+            continue;
+        cleaned.add(rawLine.trimEnd());
     }
 
-    if (text.startsWithIgnoreCase("MAGDA_COMPACT_V1"))
-        return parseCompactV1(text);
-
-    if (text.startsWithChar('{'))
-        return parseImportJsonV1(text);
-
-    if (isDslLikely(text))
-        return parseDslV1(text);
-
-    return parseLegacyCompact(text);
+    return cleaned.joinIntoString("\n").trim();
 }
 
-ImportPreview WebCopilotImportParser::parseCompactV1(const juce::String& text) const {
-    ImportPreview preview;
-    preview.format = WebCopilotFormat::MagdaCompactV1;
-    preview.detectedFormatName = formatName(preview.format);
+juce::String WebCopilotImportParser::detectFormatName(const juce::String& input) {
+    auto normalized = normalizeInput(input);
+    if (normalized.isEmpty())
+        return {};
 
     juce::StringArray lines;
-    lines.addLines(text);
+    lines.addLines(normalized);
 
-    int lineNumber = 0;
-    for (auto rawLine : lines) {
-        lineNumber++;
-        auto line = rawLine.trim();
-        if (line.isEmpty() || line.startsWith("//") || line.startsWithChar('#'))
-            continue;
-        if (uppercase(line) == "MAGDA_COMPACT_V1")
-            continue;
+    if (findRelevantStartLine(lines, WebCopilotInputFormat::CompactV1) >= 0)
+        return "MAGDA_COMPACT_V1";
+    if (findRelevantStartLine(lines, WebCopilotInputFormat::JsonV1) >= 0)
+        return "MAGDA_IMPORT_JSON_V1";
+    if (findRelevantStartLine(lines, WebCopilotInputFormat::DslV1) >= 0)
+        return "MAGDA_DSL_V1";
 
-        auto tokens = tokenizePreservingQuotes(line);
-        if (tokens.empty())
-            continue;
+    return "UNKNOWN";
+}
 
-        auto op = uppercase(tokens[0]);
-
-        if (op == "TRACK") {
-            TrackOp payload;
-            if (tokens.size() >= 3 && uppercase(tokens[1]) == "FX") {
-                payload.fxAlias = collectRemaining(tokens, 2);
-            } else {
-                payload.name = collectRemaining(tokens, 1);
-            }
-            if (payload.name.isEmpty() && payload.fxAlias.isEmpty()) {
-                preview.error = "TRACK line " + juce::String(lineNumber) + " is missing a name.";
-                return preview;
-            }
-            preview.instructions.push_back({OpCode::Track, payload});
-            continue;
-        }
-
-        if (op == "CLIP") {
-            ClipOp payload;
-            payload.target.implicit = true;
-            size_t index = 1;
-            auto explicitRef = parseExplicitTrackRef(tokens, index);
-            if (explicitRef.id > 0 || explicitRef.name.isNotEmpty())
-                payload.target = explicitRef;
-            double bar = 0.0;
-            double len = 0.0;
-            if (!tryParseNamedDouble(tokens, "BAR", bar) || !tryParseNamedDouble(tokens, "LEN", len)) {
-                preview.error = "CLIP line " + juce::String(lineNumber) + " must include BAR and LEN.";
-                return preview;
-            }
-            payload.bar = bar;
-            payload.lengthBars = len;
-            for (size_t i = 0; i + 1 < tokens.size(); ++i) {
-                if (uppercase(tokens[i]) == "NAME") {
-                    payload.name = tokens[i + 1];
-                    break;
-                }
-            }
-            preview.instructions.push_back({OpCode::Clip, payload});
-            continue;
-        }
-
-        if (op == "CHORD") {
-            if (tokens.size() < 3) {
-                preview.error = "CHORD line " + juce::String(lineNumber) + " must include root and quality.";
-                return preview;
-            }
-            ChordOp payload;
-            payload.root = tokens[1];
-            payload.quality = tokens[2];
-            if (!tryParseNamedDouble(tokens, "BEAT", payload.beat) ||
-                !tryParseNamedDouble(tokens, "LEN", payload.length)) {
-                preview.error = "CHORD line " + juce::String(lineNumber) + " must include BEAT and LEN.";
-                return preview;
-            }
-            tryParseNamedInt(tokens, "VEL", payload.velocity);
-            preview.instructions.push_back({OpCode::Chord, payload});
-            continue;
-        }
-
-        if (op == "NOTE") {
-            if (tokens.size() < 2) {
-                preview.error = "NOTE line " + juce::String(lineNumber) + " must include a pitch.";
-                return preview;
-            }
-            NoteOp payload;
-            payload.pitch = tokens[1];
-            if (!tryParseNamedDouble(tokens, "BEAT", payload.beat) ||
-                !tryParseNamedDouble(tokens, "LEN", payload.length)) {
-                preview.error = "NOTE line " + juce::String(lineNumber) + " must include BEAT and LEN.";
-                return preview;
-            }
-            tryParseNamedInt(tokens, "VEL", payload.velocity);
-            preview.instructions.push_back({OpCode::Note, payload});
-            continue;
-        }
-
-        if (op == "ARP") {
-            if (tokens.size() < 3) {
-                preview.error = "ARP line " + juce::String(lineNumber) + " must include root and quality.";
-                return preview;
-            }
-            ArpOp payload;
-            payload.root = tokens[1];
-            payload.quality = tokens[2];
-            if (!tryParseNamedDouble(tokens, "BEAT", payload.beat) ||
-                !tryParseNamedDouble(tokens, "STEP", payload.step)) {
-                preview.error = "ARP line " + juce::String(lineNumber) + " must include BEAT and STEP.";
-                return preview;
-            }
-            tryParseNamedDouble(tokens, "BEATS", payload.beats);
-            preview.instructions.push_back({OpCode::Arp, payload});
-            continue;
-        }
-
-        if (op == "FX") {
-            FxOp payload;
-            payload.target.implicit = true;
-            size_t index = 1;
-            auto explicitRef = parseExplicitTrackRef(tokens, index);
-            if (explicitRef.id > 0 || explicitRef.name.isNotEmpty())
-                payload.target = explicitRef;
-            payload.fxName = collectRemaining(tokens, index);
-            if (payload.fxName.isEmpty()) {
-                preview.error = "FX line " + juce::String(lineNumber) + " is missing the effect name.";
-                return preview;
-            }
-            preview.instructions.push_back({OpCode::Fx, payload});
-            continue;
-        }
-
-        if (op == "SET") {
-            SetOp payload;
-            payload.target.implicit = true;
-            size_t index = 1;
-            auto explicitRef = parseExplicitTrackRef(tokens, index);
-            if (explicitRef.id > 0 || explicitRef.name.isNotEmpty())
-                payload.target = explicitRef;
-            for (; index < tokens.size(); ++index) {
-                auto token = tokens[index];
-                auto eq = token.indexOfChar('=');
-                if (eq > 0)
-                    payload.props.set(token.substring(0, eq), token.substring(eq + 1));
-            }
-            if (payload.props.size() == 0) {
-                preview.error = "SET line " + juce::String(lineNumber) + " needs key=value pairs.";
-                return preview;
-            }
-            preview.instructions.push_back({OpCode::Set, payload});
-            continue;
-        }
-
-        if (op == "DEL") {
-            if (tokens.size() < 2) {
-                preview.error = "DEL line " + juce::String(lineNumber) + " needs a target.";
-                return preview;
-            }
-            DelOp payload;
-            if (uppercase(tokens[1]) == "TRACK" && tokens.size() >= 3)
-                payload.target = parseTrackRefToken(tokens[2]);
-            else
-                payload.target = parseTrackRefToken(tokens[1]);
-            preview.instructions.push_back({OpCode::Del, payload});
-            continue;
-        }
-
-        if (op == "MUTE") {
-            MuteOp payload;
-            payload.name = collectRemaining(tokens, 1);
-            if (payload.name.isEmpty()) {
-                preview.error = "MUTE line " + juce::String(lineNumber) + " needs a track name.";
-                return preview;
-            }
-            preview.instructions.push_back({OpCode::Mute, payload});
-            continue;
-        }
-
-        if (op == "SOLO") {
-            SoloOp payload;
-            payload.name = collectRemaining(tokens, 1);
-            if (payload.name.isEmpty()) {
-                preview.error = "SOLO line " + juce::String(lineNumber) + " needs a track name.";
-                return preview;
-            }
-            preview.instructions.push_back({OpCode::Solo, payload});
-            continue;
-        }
-
-        preview.error = "Unsupported MAGDA_COMPACT_V1 line " + juce::String(lineNumber) + ": " + line;
+ImportPreview WebCopilotImportParser::parse(const juce::String& input) const {
+    ImportPreview preview;
+    preview.normalizedText = normalizeInput(input);
+    if (preview.normalizedText.isEmpty()) {
+        preview.error = "No input text to import.";
         return preview;
     }
 
-    preview.valid = !preview.instructions.empty();
-    if (!preview.valid)
-        preview.warning = "No instructions found inside MAGDA_COMPACT_V1 block.";
-    summariseInstructions(preview);
+    preview.formatName = detectFormatName(preview.normalizedText);
+
+    if (preview.formatName == "MAGDA_COMPACT_V1") {
+        preview.format = WebCopilotInputFormat::CompactV1;
+        preview.normalizedText = trimToRelevantSection(preview.normalizedText, WebCopilotInputFormat::CompactV1);
+        auto body = stripHeader(preview.normalizedText, "MAGDA_COMPACT_V1");
+
+        CompactParser parser;
+        auto instructions = parser.parse(body);
+        if (instructions.empty()) {
+            preview.error = parser.getLastError().isNotEmpty() ? parser.getLastError()
+                                                               : "Could not parse compact import.";
+            return preview;
+        }
+
+        populatePreviewFromInstructions(instructions, preview);
+        preview.valid = true;
+        if (!preview.normalizedText.trimStart().startsWithIgnoreCase("MAGDA_COMPACT_V1"))
+            preview.warnings.add("Input had no MAGDA_COMPACT_V1 header. Parsed as compact anyway.");
+        return preview;
+    }
+
+    if (preview.formatName == "MAGDA_IMPORT_JSON_V1") {
+        preview.format = WebCopilotInputFormat::JsonV1;
+        preview.normalizedText = trimToRelevantSection(preview.normalizedText, WebCopilotInputFormat::JsonV1);
+
+        std::vector<Instruction> instructions;
+        juce::String error;
+        if (!parseJsonToInstructions(preview.normalizedText, instructions, error)) {
+            preview.error = error.isNotEmpty() ? error : "Could not parse JSON import.";
+            return preview;
+        }
+
+        populatePreviewFromInstructions(instructions, preview);
+        preview.valid = true;
+        return preview;
+    }
+
+    if (preview.formatName == "MAGDA_DSL_V1") {
+        preview.format = WebCopilotInputFormat::DslV1;
+        preview.normalizedText = trimToRelevantSection(preview.normalizedText, WebCopilotInputFormat::DslV1);
+        preview.valid = true;
+        preview.actions.add("Execute raw MAGDA DSL (advanced mode)");
+        preview.destructive = true;
+        preview.warnings.add("DSL preview is coarse. Review carefully before applying.");
+        return preview;
+    }
+
+    preview.error = "Could not detect a supported import format.";
     return preview;
 }
 
-ImportPreview WebCopilotImportParser::parseImportJsonV1(const juce::String& text) const {
-    ImportPreview preview;
-    preview.format = WebCopilotFormat::MagdaImportJsonV1;
-    preview.detectedFormatName = formatName(preview.format);
+bool WebCopilotImportParser::apply(const ImportPreview& preview, juce::String& outResults,
+                                   const WebCopilotApplyOptions& options) const {
+    outResults.clear();
 
-    auto parsed = juce::JSON::parse(text);
-    if (parsed.isVoid() || !parsed.isObject()) {
-        preview.error = "Could not parse JSON import payload.";
-        return preview;
+    if (!preview.valid) {
+        outResults = preview.error;
+        return false;
     }
 
-    auto* obj = parsed.getDynamicObject();
-    if (obj == nullptr) {
-        preview.error = "Import JSON root must be an object.";
-        return preview;
+    if (preview.format == WebCopilotInputFormat::CompactV1 ||
+        preview.format == WebCopilotInputFormat::JsonV1) {
+        juce::StringArray logs;
+        if (options.overwriteExistingClips)
+            deleteOverlappingClips(preview.compactInstructions, logs);
+
+        CompactExecutor executor;
+        const bool ok = executor.execute(preview.compactInstructions);
+        if (!logs.isEmpty())
+            outResults = logs.joinIntoString("\n");
+        auto execResults = executor.getResults();
+        if (execResults.isNotEmpty())
+            outResults = outResults.isNotEmpty() ? outResults + "\n" + execResults : execResults;
+        if (!ok && executor.getError().isNotEmpty())
+            outResults = executor.getError() + (outResults.isNotEmpty() ? "\n" + outResults : "");
+        return ok;
     }
 
-    auto format = obj->getProperty("format").toString();
-    if (format.isNotEmpty() && !format.equalsIgnoreCase("MAGDA_IMPORT_JSON_V1") &&
-        !format.equalsIgnoreCase("MAGDA_JSON_IMPORT_V1")) {
-        preview.warning = "JSON parsed successfully, but format header was unexpected: " + format;
+    if (preview.format == WebCopilotInputFormat::DslV1) {
+        auto body = stripHeader(preview.normalizedText, "MAGDA_DSL_V1");
+        dsl::Interpreter interpreter;
+        const bool ok = interpreter.execute(body.toRawUTF8());
+        outResults = ok ? interpreter.getResults() : interpreter.getError();
+        return ok;
     }
 
-    auto trackName = obj->getProperty("target_track").toString();
-    if (trackName.isEmpty())
-        trackName = obj->getProperty("track").toString();
-
-    auto createTrack = static_cast<bool>(obj->getProperty("create_track"));
-    if (createTrack && trackName.isNotEmpty())
-        preview.instructions.push_back({OpCode::Track, TrackOp{trackName, {}}});
-
-    if (auto clipVar = obj->getProperty("clip"); clipVar.isObject()) {
-        auto* clipObj = clipVar.getDynamicObject();
-        ClipOp clipOp;
-        clipOp.target.implicit = trackName.isEmpty();
-        if (!trackName.isEmpty())
-            clipOp.target.name = trackName;
-        clipOp.bar = clipObj->getProperty("bar");
-        clipOp.lengthBars = clipObj->getProperty("length_bars");
-        clipOp.name = clipObj->getProperty("name").toString();
-        preview.instructions.push_back({OpCode::Clip, clipOp});
-    }
-
-    if (auto fxVar = obj->getProperty("fx"); fxVar.isArray()) {
-        if (auto* fxArr = fxVar.getArray()) {
-            for (const auto& entry : *fxArr) {
-                if (!entry.isObject())
-                    continue;
-                auto* fxObj = entry.getDynamicObject();
-                FxOp fxOp;
-                auto fxTrack = fxObj->getProperty("track").toString();
-                if (fxTrack.isNotEmpty())
-                    fxOp.target.name = fxTrack;
-                else if (trackName.isNotEmpty())
-                    fxOp.target.name = trackName;
-                else
-                    fxOp.target.implicit = true;
-                fxOp.fxName = fxObj->getProperty("name").toString();
-                if (fxOp.fxName.isNotEmpty())
-                    preview.instructions.push_back({OpCode::Fx, fxOp});
-            }
-        }
-    }
-
-    if (auto setVar = obj->getProperty("set"); setVar.isObject()) {
-        auto* setObj = setVar.getDynamicObject();
-        SetOp setOp;
-        if (trackName.isNotEmpty())
-            setOp.target.name = trackName;
-        else
-            setOp.target.implicit = true;
-        for (const auto& key : setObj->getProperties().getAllKeys())
-            setOp.props.set(key, setObj->getProperty(key).toString());
-        if (setOp.props.size() > 0)
-            preview.instructions.push_back({OpCode::Set, setOp});
-    }
-
-    if (auto notesVar = obj->getProperty("notes"); notesVar.isArray()) {
-        if (auto* notesArr = notesVar.getArray()) {
-            for (const auto& entry : *notesArr) {
-                if (!entry.isObject())
-                    continue;
-                auto* noteObj = entry.getDynamicObject();
-                NoteOp noteOp;
-                noteOp.pitch = noteObj->getProperty("pitch").toString();
-                noteOp.beat = noteObj->getProperty("beat");
-                noteOp.length = noteObj->getProperty("length");
-                if (noteObj->hasProperty("velocity"))
-                    noteOp.velocity = static_cast<int>(noteObj->getProperty("velocity"));
-                preview.instructions.push_back({OpCode::Note, noteOp});
-            }
-        }
-    }
-
-    if (auto chordsVar = obj->getProperty("chords"); chordsVar.isArray()) {
-        if (auto* chordsArr = chordsVar.getArray()) {
-            for (const auto& entry : *chordsArr) {
-                if (!entry.isObject())
-                    continue;
-                auto* chordObj = entry.getDynamicObject();
-                ChordOp chordOp;
-                chordOp.root = chordObj->getProperty("root").toString();
-                chordOp.quality = chordObj->getProperty("quality").toString();
-                chordOp.beat = chordObj->getProperty("beat");
-                chordOp.length = chordObj->getProperty("length");
-                if (chordObj->hasProperty("velocity"))
-                    chordOp.velocity = static_cast<int>(chordObj->getProperty("velocity"));
-                preview.instructions.push_back({OpCode::Chord, chordOp});
-            }
-        }
-    }
-
-    if (auto instructionsVar = obj->getProperty("instructions"); instructionsVar.isArray()) {
-        if (auto* instArr = instructionsVar.getArray()) {
-            for (const auto& entry : *instArr) {
-                if (!entry.isObject())
-                    continue;
-                auto* instObj = entry.getDynamicObject();
-                auto op = instObj->getProperty("op").toString().toUpperCase();
-                if (op == "TRACK") {
-                    TrackOp trackOp;
-                    trackOp.name = instObj->getProperty("name").toString();
-                    trackOp.fxAlias = instObj->getProperty("fx_alias").toString();
-                    preview.instructions.push_back({OpCode::Track, trackOp});
-                } else if (op == "CLIP") {
-                    ClipOp clipOp;
-                    auto ref = instObj->getProperty("track").toString();
-                    if (ref.isNotEmpty())
-                        clipOp.target = parseTrackRefToken(ref);
-                    else
-                        clipOp.target.implicit = true;
-                    clipOp.bar = instObj->getProperty("bar");
-                    clipOp.lengthBars = instObj->getProperty("length_bars");
-                    clipOp.name = instObj->getProperty("name").toString();
-                    preview.instructions.push_back({OpCode::Clip, clipOp});
-                } else if (op == "NOTE") {
-                    NoteOp noteOp;
-                    noteOp.pitch = instObj->getProperty("pitch").toString();
-                    noteOp.beat = instObj->getProperty("beat");
-                    noteOp.length = instObj->getProperty("length");
-                    if (instObj->hasProperty("velocity"))
-                        noteOp.velocity = static_cast<int>(instObj->getProperty("velocity"));
-                    preview.instructions.push_back({OpCode::Note, noteOp});
-                } else if (op == "CHORD") {
-                    ChordOp chordOp;
-                    chordOp.root = instObj->getProperty("root").toString();
-                    chordOp.quality = instObj->getProperty("quality").toString();
-                    chordOp.beat = instObj->getProperty("beat");
-                    chordOp.length = instObj->getProperty("length");
-                    if (instObj->hasProperty("velocity"))
-                        chordOp.velocity = static_cast<int>(instObj->getProperty("velocity"));
-                    preview.instructions.push_back({OpCode::Chord, chordOp});
-                }
-            }
-        }
-    }
-
-    preview.valid = !preview.instructions.empty();
-    if (!preview.valid)
-        preview.warning = "JSON parsed but no import instructions were produced.";
-    summariseInstructions(preview);
-    return preview;
-}
-
-ImportPreview WebCopilotImportParser::parseDslV1(const juce::String& text) const {
-    ImportPreview preview;
-    preview.format = WebCopilotFormat::MagdaDslV1;
-    preview.detectedFormatName = formatName(preview.format);
-    preview.rawDsl = text.trim();
-    if (preview.rawDsl.startsWithIgnoreCase("MAGDA_DSL_V1")) {
-        juce::StringArray lines;
-        lines.addLines(preview.rawDsl);
-        if (lines.size() > 0)
-            lines.remove(0);
-        preview.rawDsl = lines.joinIntoString("\n").trim();
-    }
-    preview.valid = preview.rawDsl.isNotEmpty();
-    if (preview.valid) {
-        addPreviewLine(preview, "~ Raw DSL payload detected.");
-        addPreviewLine(preview, "~ Preview is heuristic only; execution will use the DSL interpreter.");
-        if (preview.rawDsl.contains("delete") || preview.rawDsl.contains(".delete"))
-            preview.destructive = true;
-    } else {
-        preview.error = "DSL payload was empty after stripping wrapper text.";
-    }
-    return preview;
-}
-
-ImportPreview WebCopilotImportParser::parseLegacyCompact(const juce::String& text) const {
-    ImportPreview preview;
-    preview.format = WebCopilotFormat::LegacyCompact;
-    preview.detectedFormatName = formatName(preview.format);
-
-    CompactParser parser;
-    preview.instructions = parser.parse(text);
-    if (preview.instructions.empty()) {
-        preview.error = parser.getLastError().isNotEmpty() ? parser.getLastError()
-                                                           : "Could not recognise the pasted payload.";
-        return preview;
-    }
-
-    preview.valid = true;
-    preview.warning = "Using legacy compact syntax; MAGDA_COMPACT_V1 is recommended for web prompts.";
-    summariseInstructions(preview);
-    return preview;
+    outResults = "Unsupported import format.";
+    return false;
 }
 
 }  // namespace magda
